@@ -1,9 +1,13 @@
-// endedAt: when the main turn the estimate was given in ended; the clock stops there.
-export type HeatEta = { minutes: number; startedAt: number; endedAt?: number }
+// endedAt: when the work the estimate covers ended; the clock stops there.
+// covers: the ids of the agents and background commands the estimate's own turn started; it runs on until
+// they end.
+// turn: the main turn the estimate was stated in; only launches in that turn are covered.
+export type HeatEta = { minutes: number; startedAt: number; endedAt?: number; covers?: string[]; turn?: string }
 export type HeatTask = { id: string; kind: string; at: number }
 export type HeatAgent = { id: string; description: string; startedAt: number }
 export type HeatAgentEta = { minutes: number; at: number }
-export type HeatWait = { kind: 'question' | 'permission'; since: number; id: string; loop: string | null }
+// tool: the tool the call asks about; absent on waits saved by an earlier version.
+export type HeatWait = { kind: 'question' | 'permission'; since: number; id: string; loop: string | null; tool?: string }
 export type HeatCache = { at: number; ttlMinutes: number }
 
 declare module 'claude-code' {

@@ -173,10 +173,11 @@ Start a new session afterwards. Sessions that were already open pick the mod up 
 - The background needs a Claude desktop app build that draws mod themes. The row works everywhere, the terminal included.
 - The desktop app draws one background for the whole window, so in split view the blocks follow a single session. The row and its dots are always per session.
 - A background command or workflow that was already running when the mod loaded is not counted, and neither is anything the app watches outside the session, such as a pull request's checks.
-- The countdown reads an estimate in minutes from Claude's reply: `Estimate: 10 minutes`, `Estimate: about 5 min` or `On it. Estimate 25 min`. A report of finished work, such as `estimate 15 min, actual 2`, does not start one. A new estimate replaces a running one. It runs until the main turn has ended and no agent is still running. A countdown more than 4 hours over, or 3 times its estimate over if that is longer, is dropped as stale.
+- The countdown reads an estimate in minutes from Claude's reply: `Estimate: 10 minutes`, `Estimate: about 5 min` or `On it. Estimate 25 min`. A report of finished work, such as `estimate 15 min, actual 2`, does not start one. A new estimate replaces a running one. It covers the turn it was given in and any agents or background commands that turn started: it runs until they have all ended. A countdown more than 4 hours over, or 3 times its estimate over if that is longer, is dropped as stale.
 - The cache timer counts from the time of Claude's last request. Each reply reports how long its cache lasts (5 minutes or 1 hour) and the timer uses that. Where a reply does not say, the mod assumes 60 minutes: the constant `CACHE_TTL_MINUTES` in `hooks/register.tsx`.
-- In auto mode the classifier answers most permission checks, so the row only says `Waiting on you` for a permission when a person is really being asked.
-- Notifications go through your own notification setting in Claude Code. They are headed `context-heat` and named after the session's title, or the repo's folder when the session has none.
+- A permission shows as `Waiting on you` only after it has been open for 8 seconds, so an ask that auto mode's classifier settles at once never shows. It clears when the call ends or, for an agent, when the agent starts.
+- The mod uses no classic hook events (`classic.UserPromptSubmit`, `classic.PostToolUse` and the like): a security plugin installed above it can pass those on past it, so they may never arrive.
+- Notifications go through your own notification setting in Claude Code. They are headed `context-heat` and named after the repo's folder.
 - The 600k limit is the constant `LIMIT`, and the nudge point is `NUDGE_AT`, both at the top of `hooks/register.tsx`.
 
 ## Develop

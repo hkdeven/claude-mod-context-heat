@@ -92,7 +92,9 @@ const compactions = atom({ plugin: 'context-heat', key: 'compactions' } as const
 const nudged = atom({ plugin: 'context-heat', key: 'nudged' } as const, false)
 const busySince = atom({ plugin: 'context-heat', key: 'busySince' } as const, null)
 const backgroundSince = atom({ plugin: 'context-heat', key: 'backgroundSince' } as const, null)
-const title = atom({ plugin: 'context-heat', key: 'title' } as const, '')
+
+// The names the tool that starts an agent goes by.
+const AGENT_TOOLS = ['Agent', 'Task'] as const
 
 // A background task nothing has reported on for this long is taken to be gone.
 const TASK_TTL = 12 * 60 * 60 * 1000
@@ -119,7 +121,16 @@ const AGENT_ESTIMATE_RULE =
 let timer: { cancel: () => void } | null = null
 let isMainRunning = false
 let F: Features = features({})
-let mode = 'default'
+// The next main turn was started by a background task's notification, not by the person.
+let isNotificationNext = false
+// The main loop's current turn; an estimate covers launches made in its own turn only.
+let mainTurn: string | null = null
+// The session's permission mode, as the last agent.spawn carried it; null until one has.
+let mode: string | null = null
+
+// A permission ask is shown only once it has been open this long: auto mode's classifier settles most
+// asks within it, and until the first agent starts the mod cannot tell auto mode from the others.
+export const ASK_GRACE = 8 * 1000
 
 // The switches in force: FEATURES and the plugin's settings must both say on, then the dependencies apply.
 export function features(options: PluginOptions): Features {
@@ -447,15 +458,28 @@ export function doneText(name: string, estimate: HeatEta | null, now: number): s
   return `${name}: done, estimate ${estimate.minutes}, actual ${actual}`
 }
 
-// Whether a permission verdict puts the call to the person: an ask a person can answer, which in auto
-// mode means one a hook made (the classifier settles the engine's own).
+// Whether a permission verdict may put the call to the person: an ask a person can answer, which in auto
+// mode means one a hook made (the classifier settles the engine's own). The mode is null until known.
 export function isPersonAsked(
   decision: string,
   approver: string | undefined,
   askedBy: string | undefined,
-  permissionMode: string,
+  permissionMode: string | null,
 ): boolean {
   return decision === 'ask' && approver === 'person' && (askedBy !== undefined || permissionMode !== 'auto')
+}
+
+// The context shrank the way a compaction shrinks it: from at least COMPACT_FLOOR to under half.
+export const COMPACT_FLOOR = 50_000
+
+export function isCompaction(before: number, after: number): boolean {
+  return before >= COMPACT_FLOOR && after < before / 2
+}
+
+// The wait the row shows: a question at once; a permission once it has been open for ASK_GRACE, so an ask
+// the classifier settles in a moment never shows.
+export function shownWait(list: readonly HeatWait[], now: number): HeatWait | null {
+  return list.find(wait => wait.kind === 'question' || now - wait.since >= ASK_GRACE) ?? null
 }
 
 export function waitingText(name: string): string {
@@ -519,18 +543,14 @@ function startTimer($: EngineInterface): void {
 async function startEta($: EngineInterface, minutes: number): Promise<void> {
   const startedAt = await $.clock.now()
   await update($, clock, () => startedAt)
-  const started: HeatEta = { minutes, startedAt }
+  const started: HeatEta = { minutes, startedAt, turn: mainTurn ?? undefined }
   await update($, eta, () => started)
   startTimer($)
 }
 
+// The session's name in a notification: its repo's folder. (The session title came from a classic hook,
+// which a plugin above this one passes on past it.)
 async function sessionTitle($: EngineInterface): Promise<string> {
-  const named = await read($, title)
-
-  if (named !== '') {
-    return named
-  }
-
   const cwd = await $.session.cwd()
 
   return cwd.split('/').filter(part => part !== '').pop() ?? 'Claude'
@@ -573,27 +593,65 @@ async function settle($: EngineInterface): Promise<void> {
   }
 }
 
-// The main turn ended: its estimate's clock stops, and whatever it left running counts as background
-// work from now. A new main turn starts clean (`startMainTurn`).
+// Whether an estimate is still counting: it has not stopped, and either its turn is still running or one of
+// the agents and background commands its own turn started (`covers`) is among those running (`live`).
+export function isEtaLive(estimate: HeatEta | null, isTurnRunning: boolean, live: readonly string[]): boolean {
+  return (
+    estimate !== null &&
+    estimate.endedAt === undefined &&
+    (isTurnRunning || (estimate.covers ?? []).some(id => live.includes(id)))
+  )
+}
+
+// The running estimate's turn started an agent or a background command: the estimate covers that work too.
+async function coverLaunch($: EngineInterface, id: string): Promise<void> {
+  const running = await read($, eta)
+
+  if (
+    running !== null &&
+    running.endedAt === undefined &&
+    running.turn !== undefined &&
+    running.turn === mainTurn &&
+    !(running.covers ?? []).includes(id)
+  ) {
+    await update($, eta, () => ({ ...running, covers: [...(running.covers ?? []), id] }))
+  }
+}
+
+// The ids of the agents and held background commands running now.
+async function liveIds($: EngineInterface): Promise<string[]> {
+  const list = await $.agent.list().catch(() => [])
+  const running = list.filter(agent => agent.status === 'pending' || agent.status === 'running' || agent.status === 'waiting')
+  const held = F.backgroundTasks ? await read($, tasks) : []
+
+  return [...running.map(agent => agent.id), ...held.map(task => task.id)]
+}
+
+// The main turn ended: its estimate's clock stops unless work its own turn started is still running, and
+// whatever it left running counts as background work from now.
 async function endMainTurn($: EngineInterface): Promise<void> {
   const now = await $.clock.now()
   const running = await read($, eta)
+  const held = F.backgroundTasks ? (await read($, tasks)).length : 0
+  const isWorkRunning = held > 0 || (await read($, agents)) > 0
 
-  if (running !== null && running.endedAt === undefined) {
+  if (running !== null && running.endedAt === undefined && !isEtaLive(running, false, await liveIds($))) {
     const stopped = stopEta(running, now)
     await update($, eta, () => stopped)
   }
 
-  const held = F.backgroundTasks ? (await read($, tasks)).length : 0
-
-  if ((held > 0 || (await read($, agents)) > 0) && (await read($, backgroundSince)) === null) {
+  if (isWorkRunning && (await read($, backgroundSince)) === null) {
     await update($, backgroundSince, () => now)
   }
 }
 
-// A new main turn: an estimate from an earlier turn no longer applies, and the work is in the foreground.
-async function startMainTurn($: EngineInterface): Promise<void> {
-  if ((await read($, eta)) !== null) {
+// A new main turn: an estimate from an earlier turn no longer applies, unless work its turn started is still
+// running or this turn only reports that some of it ended; the work is in the foreground.
+async function startMainTurn($: EngineInterface, isNotification: boolean): Promise<void> {
+  const earlier = await read($, eta)
+  const isKept = earlier !== null && (isNotification || isEtaLive(earlier, false, await liveIds($)))
+
+  if (earlier !== null && !isKept) {
     await update($, eta, () => null)
   }
 
@@ -713,22 +771,40 @@ async function addCommand($: EngineInterface): Promise<void> {
   })
 }
 
-async function startWaiting($: EngineInterface, kind: HeatWait['kind'], id: string, loop: string | undefined): Promise<void> {
+async function startWaiting(
+  $: EngineInterface,
+  kind: HeatWait['kind'],
+  id: string,
+  loop: string | undefined,
+  tool: string,
+  isSurelyPerson = true,
+): Promise<void> {
   const now = await $.clock.now()
-  const open: HeatWait = { kind, since: now, id, loop: loop ?? null }
+  const open: HeatWait = { kind, since: now, id, loop: loop ?? null, tool }
   await update($, waits, list => [...(list ?? []).filter(wait => wait.id !== id), open])
 
-  if (F.notifications && worthNotifying(await read($, busySince), now)) {
+  // A notification goes out at once, and only for an ask known to reach a person: with the mode unknown an
+  // ask may be auto mode's classifier's, and a later check cannot tell an approved call that runs on from
+  // an open prompt.
+  if (isSurelyPerson && F.notifications && worthNotifying(await read($, busySince), now)) {
     await notify($, waitingText(await sessionTitle($)))
   }
 }
 
-// Ends the waits on that call, or in that loop, or (neither given) every wait.
-export function isEnded(wait: HeatWait, match: { id?: string; loop?: string | null }): boolean {
-  return (match.id === undefined || wait.id === match.id) && (match.loop === undefined || wait.loop === match.loop)
+type WaitMatch = { id?: string; loop?: string | null; kind?: HeatWait['kind']; tools?: readonly string[] }
+
+// Ends the waits on that call, or in that loop, or (neither given) every wait; `kind` narrows to one kind,
+// `tools` to asks about those tools.
+export function isEnded(wait: HeatWait, match: WaitMatch): boolean {
+  return (
+    (match.id === undefined || wait.id === match.id) &&
+    (match.loop === undefined || wait.loop === match.loop) &&
+    (match.kind === undefined || wait.kind === match.kind) &&
+    (match.tools === undefined || (wait.tool !== undefined && match.tools.includes(wait.tool)))
+  )
 }
 
-async function endWaiting($: EngineInterface, match: { id?: string; loop?: string | null }): Promise<void> {
+async function endWaiting($: EngineInterface, match: WaitMatch): Promise<void> {
   const open = await read($, waits)
 
   if (open.some(wait => isEnded(wait, match))) {
@@ -790,6 +866,13 @@ export const register: Register = (on, options) => {
   on('session.measure', async ($, e, next) => {
     // A hot reload stops the old timer and raises no session.start: start it again here and at each turn.
     startTimer($)
+
+    // A compaction, read from the context shrinking: the compact event is passed on past this mod by
+    // cc-plugin-sec-default, and each skip printed a line into the session.
+    if (F.compactionCount && e.context.tokens !== undefined && isCompaction(await read($, tokens), e.context.tokens)) {
+      await update($, compactions, count => (count ?? 0) + 1).catch(() => undefined)
+    }
+
     await setTokens($, e.context.tokens)
 
     // A turn ended: where no request was seen yet (a reload mid-session), start the cache line from now.
@@ -805,12 +888,16 @@ export const register: Register = (on, options) => {
     // A background task's notification: note which tasks ended, and add no estimate note to it.
     // The turn it starts settles the work when it completes.
     if (e.origin?.kind === 'task-notification') {
+      isNotificationNext = true
+
       if (F.backgroundTasks) {
         await dropTasks($, endedTasks(e.text)).catch(() => undefined)
       }
 
       return next(e)
     }
+
+    isNotificationNext = false
 
     return F.estimateNote ? next({ ...e, context: [...(e.context ?? []), ESTIMATE_RULE] }) : next(e)
   })
@@ -825,6 +912,7 @@ export const register: Register = (on, options) => {
 
       if (id !== undefined && e.agentId === undefined) {
         await addTask($, id, 'shell').catch(() => undefined)
+        await coverLaunch($, id).catch(() => undefined)
       }
 
       return ran
@@ -836,6 +924,7 @@ export const register: Register = (on, options) => {
 
       if (id !== undefined && e.agentId === undefined) {
         await addTask($, id, 'workflow').catch(() => undefined)
+        await coverLaunch($, id).catch(() => undefined)
       }
 
       return ran
@@ -856,7 +945,7 @@ export const register: Register = (on, options) => {
   if (isWatchingWaits) {
     // A question put to the person is open for as long as its call is.
     on('tool.call', { tool: 'AskUserQuestion' }, async ($, e, next) => {
-      await startWaiting($, 'question', e.tool_use_id, e.agentId).catch(() => undefined)
+      await startWaiting($, 'question', e.tool_use_id, e.agentId, e.tool).catch(() => undefined)
 
       try {
         return await next(e)
@@ -865,8 +954,10 @@ export const register: Register = (on, options) => {
       }
     })
 
-    // A call the engine puts to the person opens a permission prompt. In auto mode the classifier
-    // answers the engine's own asks, so only an ask a hook made is taken to reach the person there.
+    // An ask a person can answer may open a permission prompt; it shows only after ASK_GRACE. In auto mode
+    // the classifier settles the engine's own asks, so only an ask a hook made counts there. No classic.* hook
+    // is used: cc-plugin-sec-default runs above this mod and passes those events on past it, so they never
+    // arrive here; the mode is read from each agent.spawn instead.
     on('tool.check', async ($, e, next) => {
       const verdict = await next(e)
 
@@ -876,45 +967,20 @@ export const register: Register = (on, options) => {
         e.op === undefined &&
         e.tool !== 'AskUserQuestion'
       ) {
-        await startWaiting($, 'permission', e.tool_use_id, e.agentId).catch(() => undefined)
+        const isSurelyPerson = verdict.plugin !== undefined || (mode !== null && mode !== 'auto')
+        await startWaiting($, 'permission', e.tool_use_id, e.agentId, e.tool, isSurelyPerson).catch(() => undefined)
       }
 
       return verdict
     })
 
-    // The permission mode, and for notifications the session's title.
-    on('classic.UserPromptSubmit', async ($, e, next) => {
-      mode = e.permission_mode ?? mode
-      const result = await next(e)
-      const named = e.session_title?.trim()
-
-      if (F.notifications && named !== undefined && named !== '' && named !== (await read($, title))) {
-        await update($, title, () => named)
+    // The call is over, run, refused or failed: whatever it waited on has ended.
+    on('tool.call', async ($, e, next) => {
+      try {
+        return await next(e)
+      } finally {
+        await endWaiting($, { id: e.tool_use_id }).catch(() => undefined)
       }
-
-      return result
-    })
-
-    on('classic.PostToolUse', async ($, e, next) => {
-      mode = e.permission_mode ?? mode
-      const result = await next(e)
-      await endWaiting($, { id: e.tool_use_id }).catch(() => undefined)
-
-      return result
-    })
-
-    on('classic.PostToolUseFailure', async ($, e, next) => {
-      const result = await next(e)
-      await endWaiting($, { id: e.tool_use_id }).catch(() => undefined)
-
-      return result
-    })
-
-    on('classic.PermissionDenied', async ($, e, next) => {
-      const result = await next(e)
-      await endWaiting($, { id: e.tool_use_id }).catch(() => undefined)
-
-      return result
     })
   }
 
@@ -929,24 +995,16 @@ export const register: Register = (on, options) => {
     })
   }
 
-  if (F.compactionCount) {
-    on('session.compact', async ($, e, next) => {
-      const result = await next(e)
-
-      if (e.agentId === undefined && e.trigger !== 'precompute' && result.skip === undefined) {
-        await update($, compactions, count => (count ?? 0) + 1).catch(() => undefined)
-      }
-
-      return result
-    })
-  }
 
   on('turn.start', async ($, e, next) => {
     startTimer($)
 
     if (e.agentId === undefined) {
       isMainRunning = true
-      await startMainTurn($).catch(() => undefined)
+      mainTurn = e.turnId
+      const isNotification = isNotificationNext
+      isNotificationNext = false
+      await startMainTurn($, isNotification).catch(() => undefined)
 
       if ((await read($, busySince)) === null) {
         const now = await $.clock.now()
@@ -1018,9 +1076,25 @@ export const register: Register = (on, options) => {
   })
 
   on('agent.spawn', async ($, e, next) => {
+    // The main loop's mode; an agent's own spawns may carry a mode of its own.
+    if (e.parentAgentId === undefined) {
+      mode = e.permissionMode ?? mode
+    }
+
+    // An agent starting means the Agent call that starts it was allowed: that loop's Agent asks are no longer
+    // open, though the call itself runs on for as long as the agent does. Asks on other tools stay.
+    if (isWatchingWaits) {
+      await endWaiting($, { loop: e.parentAgentId ?? null, kind: 'permission', tools: AGENT_TOOLS }).catch(() => undefined)
+    }
+
     // Each agent is asked to state its own estimate, which its line in the agent list counts down from.
     const result = await next(F.agentList ? { ...e, prompt: `${e.prompt}\n\n${AGENT_ESTIMATE_RULE}` } : e)
     await countAgents($).catch(() => undefined)
+
+    // An agent the main loop starts is part of the work its estimate covers.
+    if (e.parentAgentId === undefined && result.agentId !== undefined) {
+      await coverLaunch($, result.agentId).catch(() => undefined)
+    }
 
     return result
   })
@@ -1054,25 +1128,26 @@ export const register: Register = (on, options) => {
       const count = await read($, tokens)
       const kinds = F.backgroundTasks ? (await read($, tasks)).map(task => task.kind) : []
       const isWorking = workLabel(e.props.isWorking, running, kinds) !== null
-      const open = F.waitingOnYou ? ((await read($, waits))[0] ?? null) : null
+      const pending = F.waitingOnYou ? await read($, waits) : []
       const estimate = F.countdown ? await read($, eta) : null
       const last = F.cacheTimer ? await read($, cache) : null
       const compacted = F.compactionCount ? compactionLabel(await read($, compactions)) : null
       const isListOpen = F.agentList && running > 0 ? await read($, listOpen) : false
       const team = isListOpen ? await read($, crew) : []
       const stated = isListOpen ? await read($, agentEtas) : {}
-      const isActive = isWorking && open === null
       // The main turn has ended and only agents or background commands are left.
       const since = isWorking && !e.props.isWorking ? await read($, backgroundSince) : null
       const isBackground = since !== null
       const isTicking =
         (estimate !== null && estimate.endedAt === undefined) ||
         isBackground ||
-        open !== null ||
-        (last !== null && !isActive) ||
+        pending.length > 0 ||
+        (last !== null && !isWorking) ||
         team.length > 0
       // Read the clock only while something on the row counts, so an idle row is not redrawn every second.
       const now = isTicking ? await read($, clock) : 0
+      const open = shownWait(pending, now)
+      const isActive = isWorking && open === null
       const countdown = estimate === null ? null : etaLabel(estimate.minutes, estimate.startedAt, now, estimate.endedAt)
       const head = workHead(isBackground)
       const cached = cacheLabel(isActive, last, now)

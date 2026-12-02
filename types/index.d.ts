@@ -1,4 +1,5 @@
-export type HeatEta = { minutes: number; startedAt: number }
+// endedAt: when the main turn the estimate was given in ended; the clock stops there.
+export type HeatEta = { minutes: number; startedAt: number; endedAt?: number }
 export type HeatTask = { id: string; kind: string; at: number }
 export type HeatAgent = { id: string; description: string; startedAt: number }
 export type HeatAgentEta = { minutes: number; at: number }
@@ -21,6 +22,7 @@ declare module 'claude-code' {
       compactions: number
       nudged: boolean
       busySince: number | null
+      backgroundSince: number | null
       title: string
     }
   }

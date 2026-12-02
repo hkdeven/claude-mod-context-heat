@@ -760,6 +760,8 @@ async function setTokens($: EngineInterface, count: number | undefined): Promise
   }
 }
 
+// A headless session has no theme, so this rejects there; every caller catches it (an uncaught throw skipped
+// the whole session start and printed a line).
 async function setLook($: EngineInterface): Promise<void> {
   await $.theme.set({ backdrop: { scene: SCENE, glass: { blur: 2, opacity: 0.8 } } })
 }
@@ -840,14 +842,15 @@ export const register: Register = (on, options) => {
     startTimer($)
 
     if (F.backdrop) {
-      await setLook($)
+      await setLook($).catch(() => undefined)
     }
 
     if (F.handoffNudge) {
       await addCommand($).catch(() => undefined)
     }
 
-    await setTokens($, (await $.session.usage()).context.tokens)
+    const usage = await $.session.usage().catch(() => null)
+    await setTokens($, usage?.context.tokens).catch(() => undefined)
     await countAgents($).catch(() => undefined)
 
     return next(e)

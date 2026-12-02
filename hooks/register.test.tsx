@@ -3,7 +3,10 @@ import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import {
+  ASK_GRACE,
   agentLabel,
+  isEtaLive,
+  shownWait,
   blocksLit,
   cacheLabel,
   cacheTtl,
@@ -16,6 +19,7 @@ import {
   figure,
   hasRow,
   heat,
+  isCompaction,
   isEnded,
   isStale,
   isPersonAsked,
@@ -24,6 +28,7 @@ import {
   overrun,
   parseEstimate,
   pausedFor,
+  register,
   rowsOf,
   scene,
   stopEta,
@@ -474,10 +479,18 @@ test('the compaction count reads in plain words and hides at zero', () => {
   expect(compactionLabel(3)).toBe('Compacted 3 times')
 })
 
-test('compactionCount on: a compaction is counted, a precompute is not', async ($, on) => {
+test('a compaction is read from the context shrinking, not from ordinary movement', () => {
+  expect(isCompaction(380_000, 40_000)).toBe(true)
+  expect(isCompaction(380_000, 300_000)).toBe(false)
+  expect(isCompaction(20_000, 2_000)).toBe(false)
+})
+
+test('compactionCount on: a compaction is counted once, a growing context is not', async ($, on) => {
   world(on)
-  await $.session.compact({ trigger: 'precompute', messages: SUMMARY })
-  await $.session.compact({ trigger: 'manual', messages: SUMMARY })
+  await measure($, 200_000)
+  await measure($, 260_000)
+  await measure($, 30_000)
+  await measure($, 45_000)
   const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
 
   expect(await ui.find({ type: 'Text', text: 'Compacted 1 time' })).toBeDefined()
@@ -486,7 +499,8 @@ test('compactionCount on: a compaction is counted, a precompute is not', async (
 
 test('compactionCount off: nothing is counted', { options: { compactionCount: false } }, async ($, on) => {
   world(on)
-  await $.session.compact({ trigger: 'manual', messages: SUMMARY })
+  await measure($, 200_000)
+  await measure($, 30_000)
   const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
 
   expect(await ui.find({ type: 'Text', text: /Compacted/ })).toBeUndefined()
@@ -512,6 +526,7 @@ test('a wait ends by its own call or its own loop, and two waits stay apart', ()
 })
 
 test('only an ask a person answers counts as waiting', () => {
+  expect(isPersonAsked('ask', 'person', undefined, null)).toBe(true)
   expect(isPersonAsked('ask', 'person', undefined, 'default')).toBe(true)
   expect(isPersonAsked('ask', 'person', undefined, 'auto')).toBe(false)
   expect(isPersonAsked('ask', 'person', 'cc-plugin-sec-default', 'auto')).toBe(true)
@@ -767,6 +782,103 @@ test("an agent's own background command is not held by the main row", async ($, 
 
   expect(await ui.find({ type: 'Text', text: /Idle/ })).toBeDefined()
   await ui.unmount()
+})
+
+// Hooks that run past cc-plugin-sec-default (2 December 2026): no classic.* hook is relied on.
+
+test('the module hooks no classic event, which a plugin above passes on past it', () => {
+  const source = String(register)
+
+  expect(source.includes("'classic.")).toBe(false)
+  expect(source.includes('"classic.')).toBe(false)
+  expect(source.includes('session.compact')).toBe(false)
+})
+
+test('the estimate forms Deven uses: a start is read, a finished report is not', () => {
+  expect(parseEstimate('NIGHTLY ALERT: none.\n\nEstimate: 25 minutes')).toBe(25)
+  expect(parseEstimate('Estimate: 60 minutes')).toBe(60)
+  expect(parseEstimate('Fixed, on :5177. estimate 20 min, actual 14 min')).toBeNull()
+  expect(parseEstimate('Live. estimate 20, actual 14')).toBeNull()
+})
+
+test('an estimate stays live while the work its turn started runs', () => {
+  expect(isEtaLive({ minutes: 25, startedAt: 0 }, true, [])).toBe(true)
+  expect(isEtaLive({ minutes: 25, startedAt: 0 }, false, ['a1'])).toBe(false)
+  expect(isEtaLive({ minutes: 25, startedAt: 0, covers: ['a1'] }, false, ['a1', 'b9'])).toBe(true)
+  // Only the work its own turn started keeps it counting, not an older command still running.
+  expect(isEtaLive({ minutes: 25, startedAt: 0, covers: ['a1'] }, false, ['b9'])).toBe(false)
+  expect(isEtaLive({ minutes: 25, startedAt: 0, endedAt: 5, covers: ['a1'] }, false, ['a1'])).toBe(false)
+})
+
+test('a later person turn with no estimate drops one whose work has ended', { options: { agentList: false } }, async ($, on) => {
+  const w = world(on, [{ id: 'old', description: 'Older work', status: 'running', startTime: 1_000_000 }])
+
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, w, 'Estimate: 25 minutes')
+  await $.agent.spawn({ prompt: 'go', description: 'Go', background: true } as never)
+  await $.turn.complete(done('t1'))
+  await $.prompt.submit({ text: 'something else' } as never)
+  await $.turn.start({ text: 'something else', turnId: 't2' })
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop', props: { ...BAND.props, isWorking: true } })
+
+  expect(await ui.find({ type: 'Text', text: /25 min/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('the turn that starts an agent keeps its estimate counting while the agent works', { options: { agentList: false } }, async ($, on) => {
+  const w = world(on, RUNNING_AGENT)
+
+  await $.turn.start({ text: 'fix both bugs', turnId: 't1' })
+  await step($, w, 'Estimate: 25 minutes')
+  await $.agent.spawn({ prompt: 'fix it', description: 'Fix it', background: true } as never)
+  await w.clock.advance(15_000)
+  await $.turn.complete(done('t1'))
+  await w.clock.advance(5 * 60_000)
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+  expect(await ui.find({ type: 'Text', text: /left of 25 min/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'Working in background: 1 agent running' })).toBeDefined()
+  await ui.unmount()
+
+  // The agent's end notice starts a main turn; it keeps the estimate.
+  await $.prompt.submit({ text: '<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n</task-notification>', origin: { kind: 'task-notification' } } as never)
+  await $.turn.start({ text: '', turnId: 't2' })
+  const again = await $.ui.mount({ ...BAND, surface: 'desktop', props: { ...BAND.props, isWorking: true } })
+
+  expect(await again.find({ type: 'Text', text: /left of 25 min/ })).toBeDefined()
+  await again.unmount()
+})
+
+test('a permission shows only after the grace, and not at all for a short ask', () => {
+  const ask = { kind: 'permission', since: 0, id: 'p1', loop: null } as const
+
+  expect(shownWait([ask], ASK_GRACE - 1)).toBeNull()
+  expect(shownWait([ask], ASK_GRACE)).toEqual(ask)
+  expect(shownWait([{ ...ask, kind: 'question' }], 0)?.kind).toBe('question')
+})
+
+// The test kit raises tool.check with no person to ask, so the start of a permission wait is checked
+// through its rules here and in the app.
+test("an agent's start ends only its parent loop's permission waits, never a question", () => {
+  const ask = { kind: 'permission', since: 0, id: 'p1', loop: null } as const
+  const question = { kind: 'question', since: 0, id: 'q1', loop: null } as const
+  const inAgent = { kind: 'permission', since: 0, id: 'p2', loop: 'a1' } as const
+
+  const agentAsk = { ...ask, id: 'p3', tool: 'Agent' }
+  const bashAsk = { ...ask, id: 'p4', tool: 'Bash' }
+  const spawned = { loop: null, kind: 'permission', tools: ['Agent', 'Task'] } as const
+
+  expect(isEnded(ask, { loop: null, kind: 'permission' })).toBe(true)
+  expect(isEnded(question, { loop: null, kind: 'permission' })).toBe(false)
+  expect(isEnded(inAgent, { loop: null, kind: 'permission' })).toBe(false)
+  expect(isEnded(agentAsk, spawned)).toBe(true)
+  expect(isEnded(bashAsk, spawned)).toBe(false)
+})
+
+test('an ask while the mode is still unknown counts, and auto mode leaves the engine asks to the classifier', () => {
+  expect(isPersonAsked('ask', 'person', undefined, null)).toBe(true)
+  expect(isPersonAsked('ask', 'person', undefined, 'auto')).toBe(false)
+  expect(isPersonAsked('ask', undefined, undefined, null)).toBe(false)
 })
 
 test('a held command drops when its notification arrives', async ($, on) => {

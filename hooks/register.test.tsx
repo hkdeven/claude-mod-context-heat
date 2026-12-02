@@ -26,6 +26,7 @@ import {
   pausedFor,
   rowsOf,
   scene,
+  stopEta,
   strip,
   stripLit,
   waitingLabel,
@@ -194,10 +195,10 @@ test('an estimate is read from a reply, never from a report of finished work', (
 })
 
 test('the countdown counts down, then counts the overrun', () => {
-  expect(etaLabel(10, 0, 0)).toEqual({ text: '10:00 left of 10 min', isOver: false })
-  expect(etaLabel(10, 0, 200_000)).toEqual({ text: '6:40 left of 10 min', isOver: false })
-  expect(etaLabel(10, 0, 600_000)).toEqual({ text: '0:00 left of 10 min', isOver: false })
-  expect(etaLabel(10, 0, 792_000)).toEqual({ text: '3:12 over the 10 min estimate', isOver: true })
+  expect(etaLabel(10, 0, 0)).toEqual({ text: '10:00 left of 10 min', isOver: false, isEnded: false })
+  expect(etaLabel(10, 0, 200_000)).toEqual({ text: '6:40 left of 10 min', isOver: false, isEnded: false })
+  expect(etaLabel(10, 0, 600_000)).toEqual({ text: '0:00 left of 10 min', isOver: false, isEnded: false })
+  expect(etaLabel(10, 0, 792_000)).toEqual({ text: '3:12 over the 10 min estimate', isOver: true, isEnded: false })
 })
 
 test('a task notification names the tasks that ended', () => {
@@ -695,5 +696,89 @@ test('a working session reads Cache warm on its own line, before any request has
 
   expect(await ui.find({ type: 'Text', text: 'Cache warm' })).toBeDefined()
   expect(await ui.findAll({ type: 'Svg' })).toHaveLength(2)
+  await ui.unmount()
+})
+
+// An estimate covers its own turn
+
+test('an ended estimate shows what it took, never an overrun', () => {
+  expect(etaLabel(1, 0, 40 * 60_000, 50_000)).toEqual({ text: 'estimate 1 min, took 0:50', isOver: false, isEnded: true })
+  expect(stopEta({ minutes: 1, startedAt: 0 }, 50_000)).toEqual({ minutes: 1, startedAt: 0, endedAt: 50_000 })
+  expect(stopEta({ minutes: 1, startedAt: 0, endedAt: 50_000 }, 90_000).endedAt).toBe(50_000)
+  expect(doneText('repo', { minutes: 1, startedAt: 0, endedAt: 60_000 }, 40 * 60_000)).toBe('repo: done, estimate 1, actual 1')
+  expect(workLabel(false, 1, [], true)).toBe('Working in background: 1 agent running')
+})
+
+const RUNNING_AGENT = [{ id: 'a1', description: 'Build it', status: 'running', startTime: 1_000_000 }]
+
+test('the turn ends with an agent still running: the estimate stops and the agent reads as background', { options: { agentList: false } }, async ($, on) => {
+  const w = world(on, RUNNING_AGENT)
+
+  await $.turn.start({ text: 'how long until this is done', turnId: 't1' })
+  await step($, w, 'About a minute. Estimate: 1 minute')
+  await w.clock.advance(20_000)
+  await $.turn.complete(done('t1'))
+  await w.clock.advance(31 * 60_000)
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+  expect(await ui.find({ type: 'Text', text: /over/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'Working in background: 1 agent running' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^for 31:/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'estimate 1 min, took 0:20' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a later turn with no estimate does not inherit the earlier one', { options: { agentList: false } }, async ($, on) => {
+  const w = world(on, RUNNING_AGENT)
+
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, w, 'Estimate: 1 minute')
+  await $.turn.complete(done('t1'))
+  await $.turn.start({ text: 'and the other thing?', turnId: 't2' })
+  await step($, w, 'It is in the handoff.')
+  await w.clock.advance(5 * 60_000)
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop', props: { ...BAND.props, isWorking: true } })
+
+  expect(await ui.find({ type: 'Text', text: /min/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /in background/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a later turn with a new estimate counts down from the new one', async ($, on) => {
+  const w = world(on, RUNNING_AGENT)
+
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, w, 'Estimate: 1 minute')
+  await $.turn.complete(done('t1'))
+  await $.turn.start({ text: 'next', turnId: 't2' })
+  await step($, w, 'Estimate: 10 minutes')
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop', props: { ...BAND.props, isWorking: true } })
+
+  expect(await ui.find({ type: 'Text', text: /left of 10 min/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /1 min/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test("an agent's own background command is not held by the main row", async ($, on) => {
+  world(on)
+  on('tool.call', () => ({ result: { backgroundTaskId: 'b1' } }) as never)
+  await $.tool.call({ tool: 'Bash', command: 'sleep 100', run_in_background: true, agentId: 'a1' } as never)
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+  expect(await ui.find({ type: 'Text', text: /Idle/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a held command drops when its notification arrives', async ($, on) => {
+  world(on)
+  on('tool.call', () => ({ result: { backgroundTaskId: 'b1' } }) as never)
+  await $.tool.call({ tool: 'Bash', command: 'sleep 100', run_in_background: true } as never)
+  await $.prompt.submit({
+    text: '<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>',
+    origin: { kind: 'task-notification' },
+  } as never)
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+  expect(await ui.find({ type: 'Text', text: /Idle/ })).toBeDefined()
   await ui.unmount()
 })

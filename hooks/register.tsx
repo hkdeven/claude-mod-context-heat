@@ -91,6 +91,7 @@ const cache = atom({ plugin: 'context-heat', key: 'cache' } as const, null)
 const compactions = atom({ plugin: 'context-heat', key: 'compactions' } as const, 0)
 const nudged = atom({ plugin: 'context-heat', key: 'nudged' } as const, false)
 const busySince = atom({ plugin: 'context-heat', key: 'busySince' } as const, null)
+const backgroundSince = atom({ plugin: 'context-heat', key: 'backgroundSince' } as const, null)
 const title = atom({ plugin: 'context-heat', key: 'title' } as const, '')
 
 // A background task nothing has reported on for this long is taken to be gone.
@@ -296,10 +297,21 @@ export function workParts(isReplying: boolean, running: number, kinds: readonly 
   return parts
 }
 
-export function workLabel(isReplying: boolean, running: number, kinds: readonly string[] = []): string | null {
+export function workLabel(
+  isReplying: boolean,
+  running: number,
+  kinds: readonly string[] = [],
+  isBackground = false,
+): string | null {
   const parts = workParts(isReplying, running, kinds)
 
-  return parts.length === 0 ? null : `Working: ${parts.join(', ')}`
+  return parts.length === 0 ? null : `${workHead(isBackground)}: ${parts.join(', ')}`
+}
+
+// "Working" while a turn runs; "Working in background" once the turn has ended and only agents or
+// background commands are left.
+export function workHead(isBackground: boolean): string {
+  return isBackground ? 'Working in background' : 'Working'
 }
 
 // The minutes in "Estimate: 10 minutes" or "On it. Estimate 25 min"; null where a reply states none.
@@ -322,13 +334,29 @@ function secondsSince(at: number, now: number): number {
   return Math.max(0, Math.floor((now - at) / 1000))
 }
 
-// "6:40 left of 10 min", or "3:12 over the 10 min estimate" once it has run past.
-export function etaLabel(minutes: number, startedAt: number, now: number): { text: string; isOver: boolean } {
+// "6:40 left of 10 min", or "3:12 over the 10 min estimate" once it has run past. An estimate covers the
+// turn it was given in: once that turn has ended (`endedAt`) the clock stops and the row shows the result,
+// "estimate 10 min, took 7:12", whatever is still running in the background.
+export function etaLabel(
+  minutes: number,
+  startedAt: number,
+  now: number,
+  endedAt?: number,
+): { text: string; isOver: boolean; isEnded: boolean } {
+  if (endedAt !== undefined) {
+    return { text: `estimate ${minutes} min, took ${clockText(secondsSince(startedAt, endedAt))}`, isOver: false, isEnded: true }
+  }
+
   const left = minutes * 60 - secondsSince(startedAt, now)
 
   return left >= 0
-    ? { text: `${clockText(left)} left of ${minutes} min`, isOver: false }
-    : { text: `${clockText(-left)} over the ${minutes} min estimate`, isOver: true }
+    ? { text: `${clockText(left)} left of ${minutes} min`, isOver: false, isEnded: false }
+    : { text: `${clockText(-left)} over the ${minutes} min estimate`, isOver: true, isEnded: false }
+}
+
+// The estimate as it stands when the main turn ends: its clock stopped there.
+export function stopEta(estimate: HeatEta, now: number): HeatEta {
+  return estimate.endedAt === undefined ? { ...estimate, endedAt: now } : estimate
 }
 
 // One agent's line: "9:42 left of 12 min", "3:05 over 15 min", or "running 4:12" with no estimate.
@@ -414,7 +442,7 @@ export function doneText(name: string, estimate: HeatEta | null, now: number): s
     return `${name}: done`
   }
 
-  const actual = Math.max(0, Math.round((now - estimate.startedAt) / 60_000))
+  const actual = Math.max(0, Math.round(((estimate.endedAt ?? now) - estimate.startedAt) / 60_000))
 
   return `${name}: done, estimate ${estimate.minutes}, actual ${actual}`
 }
@@ -465,9 +493,15 @@ async function tick($: EngineInterface): Promise<void> {
   const paused = pausedFor(await read($, clock), now, F.sleepFix)
   const running = await read($, eta)
 
-  if (paused > 0 && running !== null) {
+  if (paused > 0 && running !== null && running.endedAt === undefined) {
     const moved: HeatEta = { minutes: running.minutes, startedAt: running.startedAt + paused }
     await update($, eta, () => moved)
+  }
+
+  const since = await read($, backgroundSince)
+
+  if (paused > 0 && since !== null) {
+    await update($, backgroundSince, () => since + paused)
   }
 
   await dropStale($, now)
@@ -532,6 +566,39 @@ async function settle($: EngineInterface): Promise<void> {
 
   if (running !== null) {
     await update($, eta, () => null)
+  }
+
+  if ((await read($, backgroundSince)) !== null) {
+    await update($, backgroundSince, () => null)
+  }
+}
+
+// The main turn ended: its estimate's clock stops, and whatever it left running counts as background
+// work from now. A new main turn starts clean (`startMainTurn`).
+async function endMainTurn($: EngineInterface): Promise<void> {
+  const now = await $.clock.now()
+  const running = await read($, eta)
+
+  if (running !== null && running.endedAt === undefined) {
+    const stopped = stopEta(running, now)
+    await update($, eta, () => stopped)
+  }
+
+  const held = F.backgroundTasks ? (await read($, tasks)).length : 0
+
+  if ((held > 0 || (await read($, agents)) > 0) && (await read($, backgroundSince)) === null) {
+    await update($, backgroundSince, () => now)
+  }
+}
+
+// A new main turn: an estimate from an earlier turn no longer applies, and the work is in the foreground.
+async function startMainTurn($: EngineInterface): Promise<void> {
+  if ((await read($, eta)) !== null) {
+    await update($, eta, () => null)
+  }
+
+  if ((await read($, backgroundSince)) !== null) {
+    await update($, backgroundSince, () => null)
   }
 }
 
@@ -685,6 +752,7 @@ export const register: Register = (on, options) => {
     if (pausedFor(await read($, clock), await $.clock.now(), F.sleepFix) > 0) {
       await update($, tasks, () => [])
       await update($, eta, () => null)
+      await update($, backgroundSince, () => null)
     }
 
     await dropStale($, await $.clock.now())
@@ -748,11 +816,14 @@ export const register: Register = (on, options) => {
   })
 
   if (F.backgroundTasks) {
+    // Only the main loop's background work is held. An agent's own background command reports its end to
+    // that agent, never to the main loop's prompt.submit, so it was held until the 12-hour cut-off; the agent
+    // itself is counted as running while it waits on it.
     on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
       const ran = await next(e)
       const id = ran.deny === undefined ? (ran.result as { backgroundTaskId?: string } | undefined)?.backgroundTaskId : undefined
 
-      if (id !== undefined) {
+      if (id !== undefined && e.agentId === undefined) {
         await addTask($, id, 'shell').catch(() => undefined)
       }
 
@@ -763,7 +834,7 @@ export const register: Register = (on, options) => {
       const ran = await next(e)
       const id = ran.deny === undefined ? (ran.result as { taskId?: string } | undefined)?.taskId : undefined
 
-      if (id !== undefined) {
+      if (id !== undefined && e.agentId === undefined) {
         await addTask($, id, 'workflow').catch(() => undefined)
       }
 
@@ -875,6 +946,7 @@ export const register: Register = (on, options) => {
 
     if (e.agentId === undefined) {
       isMainRunning = true
+      await startMainTurn($).catch(() => undefined)
 
       if ((await read($, busySince)) === null) {
         const now = await $.clock.now()
@@ -936,6 +1008,10 @@ export const register: Register = (on, options) => {
       await pruneTasks($).catch(() => undefined)
     }
 
+    if (e.agentId === undefined) {
+      await endMainTurn($).catch(() => undefined)
+    }
+
     await settle($).catch(() => undefined)
 
     return result
@@ -986,10 +1062,19 @@ export const register: Register = (on, options) => {
       const team = isListOpen ? await read($, crew) : []
       const stated = isListOpen ? await read($, agentEtas) : {}
       const isActive = isWorking && open === null
-      const isTicking = estimate !== null || open !== null || (last !== null && !isActive) || team.length > 0
+      // The main turn has ended and only agents or background commands are left.
+      const since = isWorking && !e.props.isWorking ? await read($, backgroundSince) : null
+      const isBackground = since !== null
+      const isTicking =
+        (estimate !== null && estimate.endedAt === undefined) ||
+        isBackground ||
+        open !== null ||
+        (last !== null && !isActive) ||
+        team.length > 0
       // Read the clock only while something on the row counts, so an idle row is not redrawn every second.
       const now = isTicking ? await read($, clock) : 0
-      const countdown = estimate === null ? null : etaLabel(estimate.minutes, estimate.startedAt, now)
+      const countdown = estimate === null ? null : etaLabel(estimate.minutes, estimate.startedAt, now, estimate.endedAt)
+      const head = workHead(isBackground)
       const cached = cacheLabel(isActive, last, now)
       const isLimit = F.handoffWarning && count >= LIMIT
       const table = $.ui.resolve(e)
@@ -1012,14 +1097,14 @@ export const register: Register = (on, options) => {
 
         status = (
           <Box flexDirection="row" gap={1}>
-            {busy(others.length === 0 ? 'Working:' : `Working: ${others.join(', ')},`)}
+            {busy(others.length === 0 ? `${head}:` : `${head}: ${others.join(', ')},`)}
             <Button key="agents" plain onPress={toggle}>
               {`${agentWords(running)} ${isListOpen ? '▾' : '▸'}`}
             </Button>
           </Box>
         )
       } else if (F.workStatus) {
-        const label = workLabel(e.props.isWorking, running, kinds)
+        const label = workLabel(e.props.isWorking, running, kinds, isBackground)
         status = label === null ? <Text dimColor>Idle: nothing running</Text> : busy(label)
       }
 
@@ -1059,8 +1144,11 @@ export const register: Register = (on, options) => {
           <Box flexDirection="row" justifyContent="space-between">
             <Box flexDirection="row" gap={2}>
               {status}
+              {since === null || !F.workStatus ? null : <Text dimColor>{`for ${clockText(secondsSince(since, now))}`}</Text>}
               {countdown === null ? null : (
-                <Text color={countdown.isOver ? 'warning' : undefined}>{countdown.text}</Text>
+                <Text color={countdown.isOver ? 'warning' : undefined} dimColor={countdown.isEnded}>
+                  {countdown.text}
+                </Text>
               )}
             </Box>
             <Box flexDirection="row" gap={2}>

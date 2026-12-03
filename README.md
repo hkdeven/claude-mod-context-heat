@@ -58,7 +58,7 @@ Background commands and workflows count as work, so a long command reads `Workin
 
 ### Countdown (`countdown`)
 
-When Claude states `Estimate: 10 minutes`, the row counts down (`6:40 left of 10 min`), then counts the overrun in amber (`3:12 over the 10 min estimate`).
+When Claude states `Estimate: 10 minutes`, the row counts down (`6:40 left of 10 min`), then counts the overrun in amber (`3:12 over the 10 min estimate`). An agent or background command keeps the estimate of the turn that started it for its whole life, whatever turns follow: `1 agent running · 12:30 left of 200 min`, counted from its real start. One started with no estimate reads `running 41:10, no estimate given`.
 
 ![The row reading Working: Claude is replying, then 6:40 left of 10 min](docs/features/countdown.png)
 
@@ -110,7 +110,7 @@ A system notification when a session is done (`my-repo: done, estimate 25, actua
 
 ### Agent list (`agentList`)
 
-Click `3 agents running` to open a list of the agents under the row, each with its own countdown (`9:42 left of 12 min`, `3:05 over 15 min`, or `running 4:12` when the agent stated no estimate). Each agent is asked to state an estimate. The list starts closed. Needs `workStatus`.
+Click `3 agents running` to open a list of the agents under the row, each with its own countdown (`9:42 left of 12 min`, `3:05 over the 15 min estimate`, or `running 4:12, no estimate given`). Each agent is asked to state an estimate. The list starts closed. Needs `workStatus`.
 
 ![The row reading Working: 2 agents running, opened to list Review the diff for bugs, 9:42 left of 12 min, and Run the full test suite, 3:05 over 15 min in amber](docs/features/agentList.png)
 
@@ -173,7 +173,7 @@ Start a new session afterwards. Sessions that were already open pick the mod up 
 - The background needs a Claude desktop app build that draws mod themes. The row works everywhere, the terminal included.
 - The desktop app draws one background for the whole window, so in split view the blocks follow a single session. The row and its dots are always per session.
 - A background command or workflow that was already running when the mod loaded is not counted, and neither is anything the app watches outside the session, such as a pull request's checks.
-- The countdown reads an estimate in minutes from Claude's reply: `Estimate: 10 minutes`, `Estimate: about 5 min` or `On it. Estimate 25 min`. A report of finished work, such as `estimate 15 min, actual 2`, does not start one. A new estimate replaces a running one. It covers the turn it was given in and any agents or background commands that turn started: it runs until they have all ended. A countdown more than 4 hours over, or 3 times its estimate over if that is longer, is dropped as stale.
+- The countdown reads an estimate in minutes from Claude's reply: `Estimate: 10 minutes`, `Estimate: about 5 min` or `On it. Estimate 25 min`. A report of finished work, such as `estimate 15 min, actual 2`, does not start one. A new estimate replaces the main turn's, never the one an agent or background command already carries. Each agent or command keeps the estimate of the turn that started it (or, where that turn gave none, the last one stated before it) until it ends; with several running, the row shows the one due to finish last, or the main turn's own countdown while it works. A countdown more than 4 hours over, or 3 times its estimate over if that is longer, is dropped as stale.
 - The cache timer counts from the time of Claude's last request. Each reply reports how long its cache lasts (5 minutes or 1 hour) and the timer uses that. Where a reply does not say, the mod assumes 60 minutes: the constant `CACHE_TTL_MINUTES` in `hooks/register.tsx`.
 - A permission shows as `Waiting on you` only after it has been open for 8 seconds, so an ask that auto mode's classifier settles at once never shows. It clears when the call ends or, for an agent, when the agent starts.
 - The mod uses no classic hook events (`classic.UserPromptSubmit`, `classic.PostToolUse` and the like): a security plugin installed above it can pass those on past it, so they may never arrive.

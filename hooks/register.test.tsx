@@ -6,6 +6,10 @@ import {
   ASK_GRACE,
   agentLabel,
   isEtaLive,
+  launchEstimate,
+  pickWork,
+  syncedWork,
+  workText,
   shownWait,
   blocksLit,
   cacheLabel,
@@ -333,7 +337,7 @@ test('backgroundTasks on: a background command reads as work', async ($, on) => 
   await $.tool.call({ tool: 'Bash', command: 'sleep 100', run_in_background: true } as never)
   const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
 
-  expect(await ui.find({ type: 'Text', text: 'Working: 1 command running' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'Working in background: 1 command running' })).toBeDefined()
   await ui.unmount()
 })
 
@@ -607,8 +611,8 @@ test('notifications off: no notification at all', { options: { notifications: fa
 
 test('each agent counts down from its own estimate, or says how long it has run', () => {
   expect(agentLabel({ minutes: 12, at: 0 }, 0, 138_000)).toEqual({ text: '9:42 left of 12 min', isOver: false })
-  expect(agentLabel({ minutes: 15, at: 0 }, 0, 1_085_000)).toEqual({ text: '3:05 over 15 min', isOver: true })
-  expect(agentLabel(undefined, 0, 252_000)).toEqual({ text: 'running 4:12', isOver: false })
+  expect(agentLabel({ minutes: 15, at: 0 }, 0, 1_085_000)).toEqual({ text: '3:05 over the 15 min estimate', isOver: true })
+  expect(agentLabel(undefined, 0, 252_000)).toEqual({ text: 'running 4:12, no estimate given', isOver: false })
 })
 
 test('agentList on: each agent is asked for an estimate', async ($, on) => {
@@ -738,8 +742,9 @@ test('the turn ends with an agent still running: the estimate stops and the agen
 
   expect(await ui.find({ type: 'Text', text: /over/ })).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: 'Working in background: 1 agent running' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^for 31:/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: 'estimate 1 min, took 0:20' })).toBeDefined()
+  // The agent was not started by that turn: it says how long it has run, in words, from its own start.
+  expect(await ui.find({ type: 'Text', text: '· running 31:20, no estimate given' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^for / })).toBeUndefined()
   await ui.unmount()
 })
 
@@ -816,6 +821,8 @@ test('a later person turn with no estimate drops one whose work has ended', { op
   await $.turn.start({ text: 'go', turnId: 't1' })
   await step($, w, 'Estimate: 25 minutes')
   await $.agent.spawn({ prompt: 'go', description: 'Go', background: true } as never)
+  // Past the grace a just-started agent has to appear in the engine's list.
+  await w.clock.advance(31_000)
   await $.turn.complete(done('t1'))
   await $.prompt.submit({ text: 'something else' } as never)
   await $.turn.start({ text: 'something else', turnId: 't2' })
@@ -893,4 +900,252 @@ test('a held command drops when its notification arrives', async ($, on) => {
 
   expect(await ui.find({ type: 'Text', text: /Idle/ })).toBeDefined()
   await ui.unmount()
+})
+
+// Work keeps the estimate it was started under (3 December 2026, after Deven saw "1 agent running · for 0:41"
+// with no estimate while a 200 minute build agent ran on).
+
+test('running work reads in plain words: left, over, or no estimate given', () => {
+  const timed = { id: 'a1', kind: 'agent', startedAt: 60_000, minutes: 200, from: 0 }
+
+  expect(workText(timed, (200 * 60 - 750) * 1000).text).toBe('12:30 left of 200 min')
+  expect(workText(timed, (200 * 60 + 192) * 1000)).toEqual({ text: '3:12 over the 200 min estimate', isOver: true })
+  expect(workText({ ...timed, minutes: null, from: null }, 60_000 + 2470 * 1000).text).toBe('running 41:10, no estimate given')
+})
+
+test('with several running, the row speaks for the one due to finish last', () => {
+  const short = { id: 's', kind: 'shell', startedAt: 0, minutes: 5, from: 0 }
+  const long = { id: 'l', kind: 'agent', startedAt: 0, minutes: 200, from: 0 }
+  const bare = { id: 'b', kind: 'agent', startedAt: -10, minutes: null, from: null }
+
+  expect(pickWork([short, long, bare])?.id).toBe('l')
+  expect(pickWork([bare, { ...bare, id: 'c', startedAt: 5 }])?.id).toBe('b')
+  expect(pickWork([])).toBeNull()
+})
+
+test('agents follow the engine list: ended ones drop, a just-started one waits, unseen ones join', () => {
+  const none = () => ({ minutes: null, from: null })
+  const mine = { id: 'a1', kind: 'agent', startedAt: 0, minutes: 200, from: 0 }
+  const shell = { id: 'b1', kind: 'shell', startedAt: 0, minutes: 30, from: 0 }
+
+  // Not listed yet, inside the grace: kept with its estimate.
+  expect(syncedWork([mine, shell], [], 10_000, none)).toEqual([mine, shell])
+  // Not listed past the grace, or listed as ended: dropped; commands are left alone.
+  expect(syncedWork([mine, shell], [], 31_000, none)).toEqual([shell])
+  expect(syncedWork([mine], [{ id: 'a1', status: 'completed', startTime: 0 }], 1000, none)).toEqual([])
+  // A running agent the mod did not see start joins with what the caller gives it; an agent's own child does not.
+  const joined = syncedWork([], [{ id: 'a2', status: 'running', startTime: 5 }, { id: 'c1', status: 'running', startTime: 5, parentId: 'a2' }], 9, () => ({ minutes: 30, from: 5, isFallback: true, turn: 't2' }))
+  expect(joined).toEqual([{ id: 'a2', kind: 'agent', startedAt: 5, minutes: 30, from: 5, isFallback: true, turn: 't2' }])
+})
+
+test("a launch keeps its turn's estimate, else the last one stated before it, else none", () => {
+  const current = { minutes: 200, startedAt: 100, turn: 't1' }
+
+  expect(launchEstimate(current, 't1', 5, 400)).toEqual({ minutes: 200, from: 400, isFallback: false })
+  expect(launchEstimate(current, 't2', 5, 400)).toEqual({ minutes: 5, from: 400, isFallback: true })
+  expect(launchEstimate(null, 't2', null, 400)).toEqual({ minutes: null, from: null })
+})
+
+// Deven's sequence: a turn with an estimate starts an agent, then later turns (one with its own short
+// estimate, a person's reply, a hook re-prompt) come and go; the agent's countdown stays, from its real start.
+test("an agent keeps its turn's estimate across every later turn", { options: { agentList: false } }, async ($, on) => {
+  const list: { id: string; description: string; status: string; startTime: number }[] = []
+  const w = world(on, list)
+
+  await $.turn.start({ text: 'build the forms', turnId: 't1' })
+  await step($, w, 'Estimate: 200 minutes')
+  await w.clock.advance(10_000)
+  list.push({ id: 'a1', description: 'Build forms', status: 'running', startTime: 1_010_000 })
+  await $.agent.spawn({ prompt: 'build', description: 'Build forms', background: true } as never)
+  await w.clock.advance(15_000)
+  await $.turn.complete(done('t1'))
+
+  // A later turn with its own short estimate: it counts down for that turn while it works.
+  await $.prompt.submit({ text: 'which forms?' } as never)
+  await $.turn.start({ text: 'which forms?', turnId: 't2' })
+  await step($, w, 'Estimate: 5 minutes')
+  const during = await $.ui.mount({ ...BAND, surface: 'desktop', props: { ...BAND.props, isWorking: true } })
+  expect(await during.find({ type: 'Text', text: /left of 5 min/ })).toBeDefined()
+  await during.unmount()
+  await w.clock.advance(60_000)
+  await $.turn.complete(done('t2'))
+
+  // The person's answer and a hook re-prompt: short turns with no estimate.
+  await $.prompt.submit({ text: 'New forms only for now' } as never)
+  await $.turn.start({ text: 'New forms only for now', turnId: 't3' })
+  await step($, w, 'Got it.')
+  await $.turn.complete(done('t3'))
+  await $.turn.start({ text: 'Stop hook feedback: carry on', turnId: 't4' })
+  await step($, w, 'Carrying on.')
+  await $.turn.complete(done('t4'))
+
+  for (const chunk of [3600, 3600, 3600, 200 * 60 - 750 - 75 - 10_800]) await w.clock.advance(chunk * 1000)
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+  expect(await ui.find({ type: 'Text', text: 'Working in background: 1 agent running' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '· 12:30 left of 200 min' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /5 min/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^for / })).toBeUndefined()
+  await ui.unmount()
+
+  await w.clock.advance((750 + 192) * 1000)
+  const later = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+  expect(await later.find({ type: 'Text', text: '· 3:12 over the 200 min estimate' })).toBeDefined()
+  await later.unmount()
+})
+
+test('a background command keeps its estimate across later turns', async ($, on) => {
+  const w = world(on)
+  on('tool.call', () => ({ result: { backgroundTaskId: 'b1' } }) as never)
+
+  await $.turn.start({ text: 'run the suite', turnId: 't1' })
+  await step($, w, 'Estimate: 30 minutes')
+  await $.tool.call({ tool: 'Bash', command: 'npm test', run_in_background: true } as never)
+  await $.turn.complete(done('t1'))
+  await $.turn.start({ text: 'thanks', turnId: 't2' })
+  await step($, w, 'Will report when it ends.')
+  await $.turn.complete(done('t2'))
+  await w.clock.advance(10 * 60_000)
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+  expect(await ui.find({ type: 'Text', text: 'Working in background: 1 command running' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '· 20:00 left of 30 min' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('an agent started with no estimate ever given says how long it has run, in words', { options: { agentList: false } }, async ($, on) => {
+  const list: { id: string; description: string; status: string; startTime: number }[] = []
+  const w = world(on, list)
+
+  await $.turn.start({ text: 'look into it', turnId: 't1' })
+  await step($, w, 'Looking.')
+  list.push({ id: 'a1', description: 'Look', status: 'running', startTime: 1_000_000 })
+  await $.agent.spawn({ prompt: 'look', description: 'Look', background: true } as never)
+  await $.turn.complete(done('t1'))
+  await $.turn.start({ text: 'and?', turnId: 't2' })
+  await step($, w, 'Still running.')
+  await $.turn.complete(done('t2'))
+  await w.clock.advance(2470 * 1000)
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+  expect(await ui.find({ type: 'Text', text: '· running 41:10, no estimate given' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^for / })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('an agent started by a turn with no estimate takes the last one stated before it', { options: { agentList: false } }, async ($, on) => {
+  const list: { id: string; description: string; status: string; startTime: number }[] = []
+  const w = world(on, list)
+
+  await $.turn.start({ text: 'plan it', turnId: 't1' })
+  await step($, w, 'Estimate: 30 minutes')
+  await $.turn.complete(done('t1'))
+  await w.clock.advance(2 * 60_000)
+  await $.turn.start({ text: 'go ahead', turnId: 't2' })
+  await step($, w, 'Starting the agent.')
+  list.push({ id: 'a1', description: 'Do it', status: 'running', startTime: 1_120_000 })
+  await $.agent.spawn({ prompt: 'do it', description: 'Do it', background: true } as never)
+  await $.turn.complete(done('t2'))
+  await w.clock.advance(10 * 60_000)
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+  // Counted from the agent's own start, not from when the earlier estimate was stated.
+  expect(await ui.find({ type: 'Text', text: '· 20:00 left of 30 min' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('an agent first seen in the list during a turn takes the fallback; one running before the turn does not', { options: { agentList: false } }, async ($, on) => {
+  const list: { id: string; description: string; status: string; startTime: number }[] = [
+    { id: 'old', description: 'Older', status: 'running', startTime: 900_000 },
+  ]
+  const w = world(on, list, false)
+
+  await $.turn.start({ text: 'plan it', turnId: 't1' })
+  await step($, w, 'Estimate: 30 minutes')
+  await $.turn.complete(done('t1'))
+  await w.clock.advance(60_000)
+  await $.turn.start({ text: 'go ahead', turnId: 't2' })
+  await w.clock.advance(5_000)
+  list.push({ id: 'a9', description: 'Foreground', status: 'running', startTime: 1_065_000 })
+  await $.turn.start({ text: '', turnId: 'x', agentId: 'a9' })
+  await w.clock.advance(60_000)
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop', props: { ...BAND.props, isWorking: true } })
+
+  expect(await ui.find({ type: 'Text', text: '· 29:00 left of 30 min' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('an agent that goes idle and is woken again keeps its estimate', { options: { agentList: false } }, async ($, on) => {
+  const list: { id: string; description: string; status: string; startTime: number }[] = []
+  const w = world(on, list)
+  on('tool.call', () => ({ result: { backgroundTaskId: 'b1' } }) as never)
+
+  // A command with no estimate keeps the session working while the agent sits idle.
+  await $.turn.start({ text: 'run the tests', turnId: 't0' })
+  await $.tool.call({ tool: 'Bash', command: 'npm test', run_in_background: true } as never)
+  await $.turn.complete(done('t0'))
+  await $.turn.start({ text: 'build', turnId: 't1' })
+  await step($, w, 'Estimate: 60 minutes')
+  list.push({ id: 'a1', description: 'Build', status: 'running', startTime: 1_000_000 })
+  await $.agent.spawn({ prompt: 'build', description: 'Build', background: true } as never)
+  await $.turn.complete(done('t1'))
+  list[0]!.status = 'idle'
+  await $.turn.start({ text: 'wait', turnId: 't2' })
+  await $.turn.complete(done('t2'))
+  list[0]!.status = 'running'
+  await $.turn.start({ text: 'carry on', turnId: 't3' })
+  await $.turn.complete(done('t3'))
+  await w.clock.advance(10 * 60_000)
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+  expect(await ui.find({ type: 'Text', text: '· 50:00 left of 60 min' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('an agent resumed under its own id after the session settled keeps its first estimate and start', { options: { agentList: false } }, async ($, on) => {
+  const list: { id: string; description: string; status: string; startTime: number }[] = []
+  const w = world(on, list)
+
+  await $.turn.start({ text: 'build', turnId: 't1' })
+  await step($, w, 'Estimate: 60 minutes')
+  list.push({ id: 'a1', description: 'Build', status: 'running', startTime: 1_000_000 })
+  await $.agent.spawn({ prompt: 'build', description: 'Build', background: true } as never)
+  await $.turn.complete(done('t1'))
+  // It goes idle and nothing else runs: the session settles.
+  list[0]!.status = 'idle'
+  await $.turn.start({ text: 'quick one', turnId: 't2' })
+  await step($, w, 'Estimate: 5 minutes')
+  await $.turn.complete(done('t2'))
+  // Woken again by a later turn with no estimate of its own.
+  await w.clock.advance(5 * 60_000)
+  await $.turn.start({ text: 'carry on with the build', turnId: 't3' })
+  list[0]!.status = 'running'
+  await $.agent.spawn({ prompt: 'carry on', description: 'Build', background: true, resume: { agentId: 'a1' } } as never)
+  await $.turn.complete(done('t3'))
+  await w.clock.advance(5 * 60_000)
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+
+  expect(await ui.find({ type: 'Text', text: '· 50:00 left of 60 min' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('the done notification keeps the estimate after later turns while its agent ran', async ($, on) => {
+  const list: { id: string; description: string; status: string; startTime: number }[] = []
+  const w = world(on, list)
+
+  await $.turn.start({ text: 'build', turnId: 't1' })
+  await step($, w, 'Estimate: 20 minutes')
+  list.push({ id: 'a1', description: 'Build', status: 'running', startTime: 1_000_000 })
+  await $.agent.spawn({ prompt: 'build', description: 'Build', background: true } as never)
+  await $.turn.complete(done('t1'))
+  await $.turn.start({ text: 'ok', turnId: 't2' })
+  await $.turn.complete(done('t2'))
+  await w.clock.advance(18 * 60_000)
+  list[0]!.status = 'completed'
+  await $.prompt.submit({ text: '<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n</task-notification>', origin: { kind: 'task-notification' } } as never)
+  await $.turn.start({ text: '', turnId: 't3' })
+  await $.turn.complete(done('t3'))
+
+  expect(w.seen.notes.at(-1)).toBe('repo: done, estimate 20, actual 18')
 })

@@ -90,9 +90,13 @@ On a small line under the dots, after a database icon: `Cache warm` while work r
 
 ![The small line of the row with a database icon and Cache cold in 0:48 in amber](docs/features/cacheTimer.png)
 
+### PR number (`prNumber`)
+
+At the bottom right of the row, on the same small line as the cache timer: `PR #118`, the pull request of the session's current branch. Hidden when the branch has no pull request. It is read with the GitHub CLI (`gh pr view`) when the session starts and again when each reply ends, so it needs `gh` installed and signed in; without it the number stays hidden.
+
 ### Compaction count (`compactionCount`)
 
-On the same small line, after an icon of two arrows pointing in: `Compacted 1 time` or `Compacted 3 times`. Hidden until the first compaction. Each compaction squeezes earlier detail into a summary, so a rising count is a sign to write the handoff and start a new session (see Terms used).
+Off by default since the PR number took the bottom right; set `compactionCount` to `true` (see Turning a feature off) to bring it back. On the same small line, after an icon of two arrows pointing in: `Compacted 1 time` or `Compacted 3 times`. Hidden until the first compaction. Each compaction squeezes earlier detail into a summary, so a rising count is a sign to write the handoff and start a new session (see Terms used).
 
 ![The small line of the row with an icon of two arrows pointing in and Compacted 1 time](docs/features/compactionCount.png)
 
@@ -156,7 +160,7 @@ At the prompt of a terminal session:
 /plugin install context-heat --marketplace hkdeven/claude-mod-context-heat
 ```
 
-Answer `y` to add the marketplace, then press Enter to choose the user scope. The next screen lists the feature settings, all on; press Enter to keep them.
+Answer `y` to add the marketplace, then press Enter to choose the user scope. The next screen lists the feature settings, all on except the compaction count; press Enter to keep them.
 
 From a shell:
 

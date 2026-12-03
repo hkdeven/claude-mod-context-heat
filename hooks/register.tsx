@@ -29,7 +29,10 @@ export const FEATURES = {
   // "Cache warm", then "Cache cold in m:ss", then "Cache cold", on a small line under the dots.
   cacheTimer: true,
   // "Compacted 2 times" on the small line under the dots; hidden until the first compaction.
-  compactionCount: true,
+  // Off by default since the PR number took the bottom right; set true to bring it back.
+  compactionCount: false,
+  // "PR #118" at the bottom right of the row, the pull request of the session's branch; hidden when there is none.
+  prNumber: true,
   // The row turns amber and says "Waiting on you" while a question or a permission prompt is open.
   waitingOnYou: true,
   // A system notification when a session is done, or starts waiting on you. Not for turns under 30 seconds.
@@ -89,6 +92,7 @@ const listOpen = atom({ plugin: 'context-heat', key: 'listOpen' } as const, fals
 const waits = atom({ plugin: 'context-heat', key: 'waits' } as const, [])
 const cache = atom({ plugin: 'context-heat', key: 'cache' } as const, null)
 const compactions = atom({ plugin: 'context-heat', key: 'compactions' } as const, 0)
+const pullRequest = atom({ plugin: 'context-heat', key: 'pullRequest' } as const, null)
 const nudged = atom({ plugin: 'context-heat', key: 'nudged' } as const, false)
 const busySince = atom({ plugin: 'context-heat', key: 'busySince' } as const, null)
 const work = atom({ plugin: 'context-heat', key: 'work' } as const, [])
@@ -181,7 +185,7 @@ export function rowsOf(hasDots: boolean, hasMeta: boolean, agentLines: number): 
 
 // Whether the row above the message box has anything to show.
 export function hasRow(f: Features): boolean {
-  return f.workStatus || f.countdown || f.dots || f.contextFigure || f.cacheTimer || f.compactionCount || f.waitingOnYou
+  return f.workStatus || f.countdown || f.dots || f.contextFigure || f.cacheTimer || f.compactionCount || f.prNumber || f.waitingOnYou
 }
 
 const STOPS = [
@@ -489,6 +493,26 @@ export function cacheTtl(
   return (usage.cache_creation_input_tokens ?? 0) > 0 || (usage.cache_read_input_tokens ?? 0) > 0
     ? (previous ?? CACHE_TTL_MINUTES)
     : null
+}
+
+export function prLabel(number: number | null): string | null {
+  return number === null || !Number.isInteger(number) || number <= 0 ? null : `PR #${number}`
+}
+
+// The number of the pull request of the session's branch, from the GitHub CLI; null where there is none.
+export function parsePr(stdout: string): number | null {
+  const number = Number.parseInt(stdout.trim(), 10)
+
+  return Number.isInteger(number) && number > 0 ? number : null
+}
+
+async function readPr($: EngineInterface): Promise<void> {
+  const found = await $.process
+    .run(['gh', 'pr', 'view', '--json', 'number', '--jq', '.number'], { timeoutMs: 15_000 })
+    .then(result => (result.exitCode === 0 ? parsePr(result.stdout) : null))
+    .catch(() => null)
+
+  await update($, pullRequest, () => found)
 }
 
 export function compactionLabel(count: number): string | null {
@@ -1048,6 +1072,10 @@ export const register: Register = (on, options) => {
     await setTokens($, usage?.context.tokens).catch(() => undefined)
     await countAgents($).catch(() => undefined)
 
+    if (F.prNumber) {
+      await readPr($).catch(() => undefined)
+    }
+
     return next(e)
   })
 
@@ -1273,6 +1301,10 @@ export const register: Register = (on, options) => {
 
     await settle($).catch(() => undefined)
 
+    if (F.prNumber && e.agentId === undefined) {
+      await readPr($).catch(() => undefined)
+    }
+
     return result
   })
 
@@ -1339,6 +1371,7 @@ export const register: Register = (on, options) => {
       const estimate = F.countdown ? await read($, eta) : null
       const last = F.cacheTimer ? await read($, cache) : null
       const compacted = F.compactionCount ? compactionLabel(await read($, compactions)) : null
+      const prText = F.prNumber ? prLabel(await read($, pullRequest)) : null
       const isListOpen = F.agentList && running > 0 ? await read($, listOpen) : false
       const team = isListOpen ? await read($, crew) : []
       const stated = isListOpen ? await read($, agentEtas) : {}
@@ -1404,8 +1437,9 @@ export const register: Register = (on, options) => {
       const icon = (source: string, alt: string) =>
         'Svg' in table ? <table.Svg source={source} alt={alt} width={12} height={12} /> : null
       const meta =
-        cached === null && compacted === null ? null : (
-          <Box flexDirection="row" gap={2}>
+        cached === null && compacted === null && prText === null ? null : (
+          <Box flexDirection="row" justifyContent="space-between" gap={2}>
+            <Box flexDirection="row" gap={2}>
             {cached === null ? null : (
               <Box flexDirection="row" gap={1}>
                 {icon(CACHE_ICON, 'Cache')}
@@ -1420,6 +1454,8 @@ export const register: Register = (on, options) => {
                 <Text dimColor>{compacted}</Text>
               </Box>
             )}
+            </Box>
+            {prText === null ? null : <Text dimColor>{prText}</Text>}
           </Box>
         )
       // The band shows `maxRows` rows whole and scrolls a taller tree. Where the own line would not fit,

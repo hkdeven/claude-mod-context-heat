@@ -37,6 +37,7 @@ declare module 'claude-code' {
       waits: HeatWait[]
       cache: HeatCache | null
       compactions: number
+      pullRequest: number | null
       nudged: boolean
       busySince: number | null
       work: HeatWork[]

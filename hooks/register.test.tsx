@@ -15,6 +15,8 @@ import {
   cacheLabel,
   cacheTtl,
   compactionLabel,
+  parsePr,
+  prLabel,
   doneText,
   endedTasks,
   etaLabel,
@@ -246,12 +248,13 @@ test('the row says idle with nothing running', async $ => {
 
 // Switches
 
-test('every feature is on by default, and a setting or FEATURES turns one off', () => {
+test('every feature is on by default but the compaction count, and a setting or FEATURES turns one off', () => {
   const all = features({})
 
-  expect(Object.values(all).every(Boolean)).toBe(true)
+  expect(all.compactionCount).toBe(false)
+  expect(Object.entries(all).filter(([, isOn]) => !isOn).map(([name]) => name)).toEqual(['compactionCount'])
   expect(features({ cacheTimer: false }).cacheTimer).toBe(false)
-  expect(features({ cacheTimer: false }).compactionCount).toBe(true)
+  expect(features({ cacheTimer: false }).prNumber).toBe(true)
   expect(hasRow(features(ALL_OFF))).toBe(false)
 })
 
@@ -489,16 +492,28 @@ test('a compaction is read from the context shrinking, not from ordinary movemen
   expect(isCompaction(20_000, 2_000)).toBe(false)
 })
 
-test('compactionCount on: a compaction is counted once, a growing context is not', async ($, on) => {
+test('compactionCount is off by default: a compaction is not shown', async ($, on) => {
   world(on)
   await measure($, 200_000)
-  await measure($, 260_000)
   await measure($, 30_000)
-  await measure($, 45_000)
   const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
 
-  expect(await ui.find({ type: 'Text', text: 'Compacted 1 time' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Compacted/ })).toBeUndefined()
   await ui.unmount()
+})
+
+// PR number
+
+test('the PR number reads as PR and the number, and hides where there is none', () => {
+  expect(prLabel(118)).toBe('PR #118')
+  expect(prLabel(null)).toBe(null)
+  expect(prLabel(0)).toBe(null)
+})
+
+test('the gh answer is read as a number, anything else is no PR', () => {
+  expect(parsePr('118\n')).toBe(118)
+  expect(parsePr('')).toBe(null)
+  expect(parsePr('no pull requests found')).toBe(null)
 })
 
 test('compactionCount off: nothing is counted', { options: { compactionCount: false } }, async ($, on) => {

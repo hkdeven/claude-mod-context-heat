@@ -73,7 +73,13 @@
     "compactionCount": {
       "type": "boolean",
       "title": "compactionCount",
-      "description": "\"Compacted 2 times\" on the small line under the row; hidden until the first compaction.",
+      "description": "\"Compacted 2 times\" on the small line under the row; hidden until the first compaction. Off by default.",
+      "default": false
+    },
+    "prNumber": {
+      "type": "boolean",
+      "title": "prNumber",
+      "description": "\"PR #118\" at the bottom right of the row, the pull request of the session's branch; hidden when there is none.",
       "default": true
     },
     "waitingOnYou": {

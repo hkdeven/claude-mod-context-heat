@@ -58,13 +58,13 @@ Background commands and workflows count as work, so a long command reads `Workin
 
 ### Countdown (`countdown`)
 
-When Claude states `Estimate: 10 minutes`, the row counts down (`6:40 left of 10 min`), then counts the overrun in amber (`3:12 over the 10 min estimate`). An agent or background command keeps the estimate of the turn that started it for its whole life, whatever turns follow: `1 agent running · 12:30 left of 200 min`, counted from its real start. One started with no estimate reads `running 41:10, no estimate given`.
+When Claude states `Estimate: 10 minutes`, the row counts down (`6:40 left of 10 min`), then counts the overrun in amber (`3:12 over the 10 min estimate`). The countdown is always the latest estimate the main session wrote, counted from when it was written, for as long as anything runs: `1 agent running · 12:30 left of 200 min`. A newer estimate replaces it at once, so the row never disagrees with Claude's last answer. Work started with no estimate stated reads `running 41:10, no estimate given`; the row never guesses a figure.
 
 ![The row reading Working: Claude is replying, then 6:40 left of 10 min](docs/features/countdown.png)
 
 ### Estimate note (`estimateNote`)
 
-A short note on each prompt, about 70 tokens, asks Claude to state an estimate before any piece of work. Only added while `countdown` or `notifications` is on. It has no look of its own.
+A short note on each prompt, about 110 tokens, asks Claude to state an estimate before any piece of work, as the total time left for everything running, and to write the line again whenever it answers a question about time. Only added while `countdown` or `notifications` is on. It has no look of its own.
 
 ### Handoff warning (`handoffWarning`)
 
@@ -90,9 +90,13 @@ On a small line under the dots, after a database icon: `Cache warm` while work r
 
 ![The small line of the row with a database icon and Cache cold in 0:48 in amber](docs/features/cacheTimer.png)
 
+### PR number (`prNumber`)
+
+At the bottom right of the row, on the same small line as the cache timer: `PR #118`, the pull request of the session's current branch. Hidden when the branch has no pull request. It is read with the GitHub CLI (`gh pr view`) when the session starts and again when each reply ends, so it needs `gh` installed and signed in; without it the number stays hidden.
+
 ### Compaction count (`compactionCount`)
 
-On the same small line, after an icon of two arrows pointing in: `Compacted 1 time` or `Compacted 3 times`. Hidden until the first compaction. Each compaction squeezes earlier detail into a summary, so a rising count is a sign to write the handoff and start a new session (see Terms used).
+Off by default since the PR number took the bottom right; set `compactionCount` to `true` (see Turning a feature off) to bring it back. On the same small line, after an icon of two arrows pointing in: `Compacted 1 time` or `Compacted 3 times`. Hidden until the first compaction. Each compaction squeezes earlier detail into a summary, so a rising count is a sign to write the handoff and start a new session (see Terms used).
 
 ![The small line of the row with an icon of two arrows pointing in and Compacted 1 time](docs/features/compactionCount.png)
 
@@ -156,7 +160,7 @@ At the prompt of a terminal session:
 /plugin install context-heat --marketplace hkdeven/claude-mod-context-heat
 ```
 
-Answer `y` to add the marketplace, then press Enter to choose the user scope. The next screen lists the feature settings, all on; press Enter to keep them.
+Answer `y` to add the marketplace, then press Enter to choose the user scope. The next screen lists the feature settings, all on except the compaction count; press Enter to keep them.
 
 From a shell:
 
@@ -173,7 +177,7 @@ Start a new session afterwards. Sessions that were already open pick the mod up 
 - The background needs a Claude desktop app build that draws mod themes. The row works everywhere, the terminal included.
 - The desktop app draws one background for the whole window, so in split view the blocks follow a single session. The row and its dots are always per session.
 - A background command or workflow that was already running when the mod loaded is not counted, and neither is anything the app watches outside the session, such as a pull request's checks.
-- The countdown reads an estimate in minutes from Claude's reply: `Estimate: 10 minutes`, `Estimate: about 5 min` or `On it. Estimate 25 min`. A report of finished work, such as `estimate 15 min, actual 2`, does not start one. A new estimate replaces the main turn's, never the one an agent or background command already carries. Each agent or command keeps the estimate of the turn that started it (or, where that turn gave none, the last one stated before it) until it ends; with several running, the row shows the one due to finish last, or the main turn's own countdown while it works. A countdown more than 4 hours over, or 3 times its estimate over if that is longer, is dropped as stale.
+- The countdown reads an estimate in minutes from Claude's reply: `Estimate: 10 minutes`, `Estimate: about 5 min` or `On it. Estimate 25 min`. A report of finished work, such as `estimate 15 min, actual 2` or `estimate 10 min, took 7:12`, and an estimate in quotes do not start one. Only the main session's own reply text is read: never an agent's reply, a prompt, a task notification or the mod's own notes. An estimate is taken up as it streams, before the tool call after it runs, so an agent started in the same reply runs under it. Once nothing runs, the estimate is cleared, so finished work never lends its figure to the next piece of work. A countdown more than 4 hours over, or 3 times its estimate over if that is longer, is dropped as stale.
 - The cache timer counts from the time of Claude's last request. Each reply reports how long its cache lasts (5 minutes or 1 hour) and the timer uses that. Where a reply does not say, the mod assumes 60 minutes: the constant `CACHE_TTL_MINUTES` in `hooks/register.tsx`.
 - A permission shows as `Waiting on you` only after it has been open for 8 seconds, so an ask that auto mode's classifier settles at once never shows. It clears when the call ends or, for an agent, when the agent starts.
 - The mod uses no classic hook events (`classic.UserPromptSubmit`, `classic.PostToolUse` and the like): a security plugin installed above it can pass those on past it, so they may never arrive.

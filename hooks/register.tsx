@@ -43,7 +43,7 @@ export const FEATURES = {
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, Register } from 'claude-code'
 
-import type { HeatAgent, HeatAgentEta, HeatCache, HeatEta, HeatTask, HeatWait } from '../types'
+import type { HeatAgent, HeatAgentEta, HeatCache, HeatEta, HeatTask, HeatWait, HeatWork } from '../types'
 
 export type Feature = keyof typeof FEATURES
 export type Features = Record<Feature, boolean>
@@ -91,7 +91,21 @@ const cache = atom({ plugin: 'context-heat', key: 'cache' } as const, null)
 const compactions = atom({ plugin: 'context-heat', key: 'compactions' } as const, 0)
 const nudged = atom({ plugin: 'context-heat', key: 'nudged' } as const, false)
 const busySince = atom({ plugin: 'context-heat', key: 'busySince' } as const, null)
-const backgroundSince = atom({ plugin: 'context-heat', key: 'backgroundSince' } as const, null)
+const work = atom({ plugin: 'context-heat', key: 'work' } as const, [])
+const lastEstimate = atom({ plugin: 'context-heat', key: 'lastEstimate' } as const, null)
+
+// Agent states that mean it has ended.
+const ENDED_AGENT = ['idle', 'completed', 'failed', 'killed']
+
+// An agent just started may not be in the engine's list yet; it is not taken as ended before this.
+const LIST_GRACE = 30 * 1000
+
+// The fields of an engine agent the work list reads.
+type AgentRow = { id: string; status: string; startTime: number; parentId?: string; spawnedBy?: string }
+
+// The estimate each agent was given, by id, so one that goes idle and is woken again keeps it. Cleared when
+// nothing runs.
+const remembered = new Map<string, HeatWork>()
 
 // The names the tool that starts an agent goes by.
 const AGENT_TOOLS = ['Agent', 'Task'] as const
@@ -125,6 +139,8 @@ let F: Features = features({})
 let isNotificationNext = false
 // The main loop's current turn; an estimate covers launches made in its own turn only.
 let mainTurn: string | null = null
+// When that turn started; only an agent started after it is taken as that turn's.
+let mainTurnAt = Number.POSITIVE_INFINITY
 // The session's permission mode, as the last agent.spawn carried it; null until one has.
 let mode: string | null = null
 
@@ -370,21 +386,63 @@ export function stopEta(estimate: HeatEta, now: number): HeatEta {
   return estimate.endedAt === undefined ? { ...estimate, endedAt: now } : estimate
 }
 
-// One agent's line: "9:42 left of 12 min", "3:05 over 15 min", or "running 4:12" with no estimate.
+// One agent's line: "9:42 left of 12 min", "3:05 over the 15 min estimate", or "running 4:12, no estimate given".
 export function agentLabel(
   estimate: HeatAgentEta | undefined,
   startedAt: number,
   now: number,
 ): { text: string; isOver: boolean } {
   if (estimate === undefined) {
-    return { text: `running ${clockText(secondsSince(startedAt, now))}`, isOver: false }
+    return { text: `running ${clockText(secondsSince(startedAt, now))}, no estimate given`, isOver: false }
   }
 
   const left = estimate.minutes * 60 - secondsSince(estimate.at, now)
 
   return left >= 0
     ? { text: `${clockText(left)} left of ${estimate.minutes} min`, isOver: false }
-    : { text: `${clockText(-left)} over ${estimate.minutes} min`, isOver: true }
+    : { text: `${clockText(-left)} over the ${estimate.minutes} min estimate`, isOver: true }
+}
+
+// The words beside a running agent or background command: "12:30 left of 200 min", "3:12 over the 200 min
+// estimate", or "running 41:10, no estimate given". Never a bare elapsed time.
+export function workText(item: HeatWork, now: number): { text: string; isOver: boolean } {
+  if (item.minutes === null) {
+    return { text: `running ${clockText(secondsSince(item.startedAt, now))}, no estimate given`, isOver: false }
+  }
+
+  const left = item.minutes * 60 - secondsSince(item.from ?? item.startedAt, now)
+
+  return left >= 0
+    ? { text: `${clockText(left)} left of ${item.minutes} min`, isOver: false }
+    : { text: `${clockText(-left)} over the ${item.minutes} min estimate`, isOver: true }
+}
+
+// The running work the row speaks for: of those with an estimate, the one due to finish last; else the one
+// that has run longest.
+export function pickWork(list: readonly HeatWork[]): HeatWork | null {
+  const timed = list.filter(item => item.minutes !== null)
+  const due = (item: HeatWork) => (item.from ?? item.startedAt) + (item.minutes ?? 0) * 60_000
+
+  if (timed.length > 0) {
+    return timed.reduce((best, item) => (due(item) > due(best) ? item : best))
+  }
+
+  return list.length === 0 ? null : list.reduce((best, item) => (item.startedAt < best.startedAt ? item : best))
+}
+
+// A launch's estimate: the running estimate of the turn that started it, else the last one stated before it.
+// Either way it counts from the launch's own start.
+export function launchEstimate(
+  current: HeatEta | null,
+  turn: string | null,
+  last: number | null,
+  startedAt: number,
+): Pick<HeatWork, 'minutes' | 'from' | 'isFallback'> {
+  if (current !== null && current.endedAt === undefined && turn !== null && current.turn === turn) {
+    return { minutes: current.minutes, from: startedAt, isFallback: false }
+  }
+
+  return last === null ? { minutes: null, from: null } : { minutes: last, from: startedAt, isFallback: true }
 }
 
 // The cache line: warm while work runs, then a countdown to cold, warning colour in the last minute.
@@ -512,20 +570,31 @@ async function dropStale($: EngineInterface, now: number): Promise<void> {
   }
 }
 
+// Running work moved forward by a gap, so time asleep or closed is not counted.
+export function shifted(item: HeatWork, paused: number): HeatWork {
+  return { ...item, startedAt: item.startedAt + paused, from: item.from === null ? null : item.from + paused }
+}
+
 async function tick($: EngineInterface): Promise<void> {
   const now = await $.clock.now()
   const paused = pausedFor(await read($, clock), now, F.sleepFix)
   const running = await read($, eta)
 
   if (paused > 0 && running !== null && running.endedAt === undefined) {
-    const moved: HeatEta = { minutes: running.minutes, startedAt: running.startedAt + paused }
+    const moved: HeatEta = { ...running, startedAt: running.startedAt + paused }
     await update($, eta, () => moved)
   }
 
-  const since = await read($, backgroundSince)
+  if (paused > 0 && (await read($, work)).length > 0) {
+    await update($, work, list =>
+      (list ?? []).map(item => shifted(item, paused)),
+    )
+  }
 
-  if (paused > 0 && since !== null) {
-    await update($, backgroundSince, () => since + paused)
+  if (paused > 0) {
+    for (const [id, item] of remembered) {
+      remembered.set(id, shifted(item, paused))
+    }
   }
 
   await dropStale($, now)
@@ -545,7 +614,64 @@ async function startEta($: EngineInterface, minutes: number): Promise<void> {
   await update($, clock, () => startedAt)
   const started: HeatEta = { minutes, startedAt, turn: mainTurn ?? undefined }
   await update($, eta, () => started)
+  await update($, lastEstimate, () => minutes)
+
+  // Work this turn started before it stated the estimate takes it over any earlier turn's.
+  const turn = mainTurn
+
+  if (turn !== null && (await read($, work)).some(item => item.turn === turn && (item.minutes === null || item.isFallback))) {
+    await update($, work, list =>
+      (list ?? []).map(item =>
+        item.turn === turn && (item.minutes === null || item.isFallback)
+          ? { ...item, ...launchEstimate(started, turn, null, item.startedAt) }
+          : item,
+      ),
+    )
+
+    for (const item of await read($, work)) {
+      if (item.turn === turn && item.minutes !== null) {
+        remembered.set(item.id, item)
+      }
+    }
+  }
+
   startTimer($)
+}
+
+// The main loop started an agent or a background command: it keeps its turn's estimate for its whole life.
+async function noteLaunch($: EngineInterface, id: string, kind: string): Promise<void> {
+  // One woken again under its own id keeps what it was first given.
+  const before = remembered.get(id)
+
+  if (before !== undefined) {
+    await update($, work, list => [...(list ?? []).filter(other => other.id !== id), before])
+
+    return
+  }
+
+  const now = await $.clock.now()
+  const known = (await read($, work)).find(item => item.id === id)
+  const startedAt = known?.startedAt ?? now
+  // Between turns nothing is the turn's: a launch then takes the fallback only.
+  const turn = isMainRunning ? mainTurn : null
+  const item: HeatWork = {
+    id,
+    kind,
+    startedAt,
+    turn: turn ?? undefined,
+    ...launchEstimate(await read($, eta), turn, await read($, lastEstimate), startedAt),
+  }
+  await update($, work, list => [...(list ?? []).filter(other => other.id !== id), item])
+
+  if (item.minutes !== null) {
+    remembered.set(id, item)
+  }
+}
+
+async function dropWork($: EngineInterface, ids: readonly string[]): Promise<void> {
+  if ((await read($, work)).some(item => ids.includes(item.id))) {
+    await update($, work, list => (list ?? []).filter(item => !ids.includes(item.id)))
+  }
 }
 
 // The session's name in a notification: its repo's folder. (The session title came from a classic hook,
@@ -588,8 +714,17 @@ async function settle($: EngineInterface): Promise<void> {
     await update($, eta, () => null)
   }
 
-  if ((await read($, backgroundSince)) !== null) {
-    await update($, backgroundSince, () => null)
+  if ((await read($, work)).length > 0) {
+    await update($, work, () => [])
+  }
+
+  // An idle agent may be woken later and keeps its estimate; one started over 12 hours ago is forgotten.
+  const now = await $.clock.now()
+
+  for (const [id, item] of remembered) {
+    if (now - item.startedAt >= TASK_TTL) {
+      remembered.delete(id)
+    }
   }
 }
 
@@ -627,36 +762,27 @@ async function liveIds($: EngineInterface): Promise<string[]> {
   return [...running.map(agent => agent.id), ...held.map(task => task.id)]
 }
 
-// The main turn ended: its estimate's clock stops unless work its own turn started is still running, and
-// whatever it left running counts as background work from now.
+// The main turn ended: its estimate's clock stops unless work its own turn started is still running. Each
+// agent and command it left running keeps its own estimate and start time (`work`), whatever turns follow.
 async function endMainTurn($: EngineInterface): Promise<void> {
   const now = await $.clock.now()
   const running = await read($, eta)
-  const held = F.backgroundTasks ? (await read($, tasks)).length : 0
-  const isWorkRunning = held > 0 || (await read($, agents)) > 0
 
   if (running !== null && running.endedAt === undefined && !isEtaLive(running, false, await liveIds($))) {
     const stopped = stopEta(running, now)
     await update($, eta, () => stopped)
   }
-
-  if (isWorkRunning && (await read($, backgroundSince)) === null) {
-    await update($, backgroundSince, () => now)
-  }
 }
 
-// A new main turn: an estimate from an earlier turn no longer applies, unless work its turn started is still
-// running or this turn only reports that some of it ended; the work is in the foreground.
+// A new main turn: an estimate from an earlier turn is kept (for the done notification) while work its turn
+// started runs, or when this turn only reports that some of it ended. The row shows it as the main turn's
+// countdown only in its own turn; running work keeps its own estimate in `work`.
 async function startMainTurn($: EngineInterface, isNotification: boolean): Promise<void> {
   const earlier = await read($, eta)
   const isKept = earlier !== null && (isNotification || isEtaLive(earlier, false, await liveIds($)))
 
   if (earlier !== null && !isKept) {
     await update($, eta, () => null)
-  }
-
-  if ((await read($, backgroundSince)) !== null) {
-    await update($, backgroundSince, () => null)
   }
 }
 
@@ -693,6 +819,10 @@ async function dropTasks($: EngineInterface, ids: readonly string[]): Promise<vo
   if (held.some(task => ids.includes(task.id))) {
     await update($, tasks, now => (now ?? []).filter(task => !ids.includes(task.id)))
   }
+
+  // Agents leave `work` by the engine's list only, so a notice that races the list cannot strip an estimate.
+  const commands = (await read($, work)).filter(item => item.kind !== 'agent' && ids.includes(item.id)).map(item => item.id)
+  await dropWork($, commands)
 }
 
 // Drops tasks nothing has reported on for a long time, so a lost notice cannot leave the row on Working for good.
@@ -703,6 +833,69 @@ async function pruneTasks($: EngineInterface): Promise<void> {
   if (liveKinds(held, now).length !== held.length) {
     await update($, tasks, list => (list ?? []).filter(task => now - task.at < TASK_TTL))
   }
+
+  const kept = new Set((await read($, tasks)).map(task => task.id))
+  const gone = (await read($, work)).filter(item => item.kind !== 'agent' && !kept.has(item.id)).map(item => item.id)
+  await dropWork($, gone)
+}
+
+// The agents in `work` follow the engine's list: an ended one drops (one just started is given LIST_GRACE to
+// appear), and a running one the mod did not see start (a reload, a spawn above it) is added with no estimate
+// and its own start time; while a main turn runs it is taken as that turn's and gets its estimate (or the
+// fallback). Pure, so the write can apply it to the list as it stands then, not to an earlier read.
+export function syncedWork(
+  known: readonly HeatWork[],
+  list: readonly AgentRow[],
+  now: number,
+  estimateFor: (agent: AgentRow) => Pick<HeatWork, 'minutes' | 'from' | 'isFallback' | 'turn'>,
+): HeatWork[] {
+  const byId = new Map(list.map(agent => [agent.id, agent]))
+  const isLive = (status: string) => !ENDED_AGENT.includes(status)
+  const kept = known.filter(item => {
+    if (item.kind !== 'agent') {
+      return true
+    }
+
+    const agent = byId.get(item.id)
+
+    return agent === undefined ? now - item.startedAt < LIST_GRACE : isLive(agent.status)
+  })
+  const ids = new Set(kept.map(item => item.id))
+  const added: HeatWork[] = list
+    .filter(agent => isLive(agent.status) && !ids.has(agent.id) && agent.parentId === undefined)
+    .map(agent => ({ id: agent.id, kind: 'agent', startedAt: agent.startTime, ...estimateFor(agent) }))
+
+  return added.length === 0 && kept.length === known.length ? [...known] : [...kept, ...added]
+}
+
+async function syncWork(
+  $: EngineInterface,
+  list: readonly AgentRow[],
+): Promise<void> {
+  const now = await $.clock.now()
+  const current = await read($, eta)
+  const last = await read($, lastEstimate)
+  const turn = isMainRunning ? mainTurn : null
+  // One the mod already knew (gone idle and woken, or listed late) keeps what it had; one a plugin started, or
+  // one already running before this turn, gets none; else it is this turn's.
+  const estimateFor = (agent: AgentRow) => {
+    const before = remembered.get(agent.id)
+
+    if (before !== undefined) {
+      return { turn: before.turn, minutes: before.minutes, from: before.from, isFallback: before.isFallback }
+    }
+
+    return turn === null || agent.spawnedBy !== undefined || agent.startTime <= mainTurnAt
+      ? { minutes: null, from: null }
+      : { turn, ...launchEstimate(current, turn, last, agent.startTime) }
+  }
+  const known = await read($, work)
+
+  const ids = (items: readonly HeatWork[]) => items.map(item => item.id).join(' ')
+
+  if (ids(syncedWork(known, list, now, estimateFor)) !== ids(known)) {
+    await update($, work, all => syncedWork(all ?? [], list, now, estimateFor))
+  }
 }
 
 async function countAgents($: EngineInterface): Promise<void> {
@@ -712,6 +905,8 @@ async function countAgents($: EngineInterface): Promise<void> {
   if (live.length !== (await read($, agents))) {
     await update($, agents, () => live.length)
   }
+
+  await syncWork($, list).catch(() => undefined)
 
   if (!F.agentList) {
     return
@@ -830,7 +1025,7 @@ export const register: Register = (on, options) => {
     if (pausedFor(await read($, clock), await $.clock.now(), F.sleepFix) > 0) {
       await update($, tasks, () => [])
       await update($, eta, () => null)
-      await update($, backgroundSince, () => null)
+      await update($, work, list => (list ?? []).filter(item => item.kind === 'agent'))
     }
 
     await dropStale($, await $.clock.now())
@@ -916,6 +1111,7 @@ export const register: Register = (on, options) => {
       if (id !== undefined && e.agentId === undefined) {
         await addTask($, id, 'shell').catch(() => undefined)
         await coverLaunch($, id).catch(() => undefined)
+        await noteLaunch($, id, 'shell').catch(() => undefined)
       }
 
       return ran
@@ -928,6 +1124,7 @@ export const register: Register = (on, options) => {
       if (id !== undefined && e.agentId === undefined) {
         await addTask($, id, 'workflow').catch(() => undefined)
         await coverLaunch($, id).catch(() => undefined)
+        await noteLaunch($, id, 'workflow').catch(() => undefined)
       }
 
       return ran
@@ -1005,6 +1202,7 @@ export const register: Register = (on, options) => {
     if (e.agentId === undefined) {
       isMainRunning = true
       mainTurn = e.turnId
+      mainTurnAt = await $.clock.now()
       const isNotification = isNotificationNext
       isNotificationNext = false
       await startMainTurn($, isNotification).catch(() => undefined)
@@ -1092,12 +1290,18 @@ export const register: Register = (on, options) => {
 
     // Each agent is asked to state its own estimate, which its line in the agent list counts down from.
     const result = await next(F.agentList ? { ...e, prompt: `${e.prompt}\n\n${AGENT_ESTIMATE_RULE}` } : e)
-    await countAgents($).catch(() => undefined)
 
-    // An agent the main loop starts is part of the work its estimate covers.
+    // An agent the main loop starts is part of the work its estimate covers, and keeps that estimate.
     if (e.parentAgentId === undefined && result.agentId !== undefined) {
       await coverLaunch($, result.agentId).catch(() => undefined)
+
+      // A workflow's agents are the workflow's work, which carries its own estimate.
+      if (e.workflow === undefined) {
+        await noteLaunch($, result.agentId, 'agent').catch(() => undefined)
+      }
     }
+
+    await countAgents($).catch(() => undefined)
 
     return result
   })
@@ -1139,11 +1343,14 @@ export const register: Register = (on, options) => {
       const team = isListOpen ? await read($, crew) : []
       const stated = isListOpen ? await read($, agentEtas) : {}
       // The main turn has ended and only agents or background commands are left.
-      const since = isWorking && !e.props.isWorking ? await read($, backgroundSince) : null
-      const isBackground = since !== null
+      const isBackground = isWorking && !e.props.isWorking
+      // The main turn's own countdown: an estimate kept from an earlier turn speaks through its work instead.
+      const isMainCounting = estimate !== null && estimate.endedAt === undefined && (estimate.turn ?? null) === mainTurn
+      // The agent or command the row speaks for, unless the main turn is working with its own countdown.
+      const picked = isWorking && F.workStatus && F.countdown && !(e.props.isWorking && isMainCounting) ? pickWork(await read($, work)) : null
       const isTicking =
-        (estimate !== null && estimate.endedAt === undefined) ||
-        isBackground ||
+        isMainCounting ||
+        picked !== null ||
         pending.length > 0 ||
         (last !== null && !isWorking) ||
         team.length > 0
@@ -1151,7 +1358,9 @@ export const register: Register = (on, options) => {
       const now = isTicking ? await read($, clock) : 0
       const open = shownWait(pending, now)
       const isActive = isWorking && open === null
-      const countdown = estimate === null ? null : etaLabel(estimate.minutes, estimate.startedAt, now, estimate.endedAt)
+      const countdown =
+        estimate === null || picked !== null ? null : etaLabel(estimate.minutes, estimate.startedAt, now, estimate.endedAt)
+      const pickedText = picked === null ? null : workText(picked, now)
       const head = workHead(isBackground)
       const cached = cacheLabel(isActive, last, now)
       const isLimit = F.handoffWarning && count >= LIMIT
@@ -1222,7 +1431,9 @@ export const register: Register = (on, options) => {
           <Box flexDirection="row" justifyContent="space-between">
             <Box flexDirection="row" gap={2}>
               {status}
-              {since === null || !F.workStatus ? null : <Text dimColor>{`for ${clockText(secondsSince(since, now))}`}</Text>}
+              {pickedText === null ? null : (
+                <Text color={pickedText.isOver ? 'warning' : undefined}>{`· ${pickedText.text}`}</Text>
+              )}
               {countdown === null ? null : (
                 <Text color={countdown.isOver ? 'warning' : undefined} dimColor={countdown.isEnded}>
                   {countdown.text}

@@ -31,6 +31,9 @@ import {
   isCompaction,
   isEnded,
   isStale,
+  isAgentStale,
+  longestEta,
+  staleAgents,
   isPersonAsked,
   liveKinds,
   nudgeDue,
@@ -1433,4 +1436,123 @@ test('a step closed early closes the stream beneath it', async ($, on) => {
   }
 
   expect(w.reply.isClosed).toBe(true)
+})
+
+// The row's countdown is the figure with the most time left, and an agent long past its own figure is not
+// counted (8 December 2026: the row read "3 agents running · 59:38 left of 60 min" while one agent had
+// 62:15 left of 90 min and another was "1522:58 over the 60 min estimate").
+
+test('the countdown is the figure that ends last, main estimate and agent estimates alike', () => {
+  const main = { minutes: 60, at: 10_000 }
+  const longAgent = { minutes: 90, at: 0 }
+  const shortAgent = { minutes: 30, at: 20_000 }
+
+  expect(longestEta([main, longAgent, shortAgent])).toBe(longAgent)
+  // The main session's total wins when it ends last, whatever order the figures come in.
+  expect(longestEta([shortAgent, { minutes: 120, at: 0 }, longAgent])).toEqual({ minutes: 120, at: 0 })
+  // Written later but shorter: the earlier, longer one still ends last.
+  expect(longestEta([{ minutes: 10, at: 600_000 }, { minutes: 60, at: 0 }])).toEqual({ minutes: 60, at: 0 })
+  expect(longestEta([null, undefined, shortAgent])).toBe(shortAgent)
+  expect(longestEta([])).toBeNull()
+})
+
+test('an agent far past its own estimate, or running 12 hours with none, is stale', () => {
+  const hour = 3_600_000
+
+  // 1522:58 over a 60 minute estimate: stale.
+  expect(isAgentStale({ minutes: 60, at: 0 }, 0, hour + 91_378_000)).toBe(true)
+  // Over, but within the 4 hour allowance: still counted.
+  expect(isAgentStale({ minutes: 60, at: 0 }, 0, hour + 3 * hour)).toBe(false)
+  // No estimate: counted for 12 hours.
+  expect(isAgentStale(undefined, 0, 11 * hour)).toBe(false)
+  expect(isAgentStale(undefined, 0, 12 * hour)).toBe(true)
+
+  const list = [
+    { id: 'old', status: 'running', startTime: 0 },
+    { id: 'new', status: 'running', startTime: 0 },
+    { id: 'ended', status: 'completed', startTime: 0 },
+  ]
+  const stated = { old: { minutes: 60, at: 0 }, new: { minutes: 90, at: 25 * hour }, ended: { minutes: 1, at: 0 } }
+
+  expect(staleAgents(list, stated, 26 * hour)).toEqual(['old'])
+})
+
+test('the screenshot of 8 December: two live agents, the longest countdown, the dead agent dropped', async ($, on) => {
+  const list: { id: string; description: string; status: string; startTime: number }[] = [
+    { id: 'c1', description: 'CO margin not shown', status: 'running', startTime: 1_000_000 },
+  ]
+  const w = world(on, list)
+
+  // Hours earlier: an agent said 60 minutes and the engine still lists it as running. (The screenshot's was
+  // 1522 minutes over; past 4 hours over is enough, and keeps the ticked test quick.)
+  await $.turn.start({ text: 'fix', turnId: 'x1', agentId: 'c1' })
+  await step($, w, 'Estimate: 60 minutes', 'c1')
+  // In steps the one-second tick can keep up with.
+  for (let left = 17_000_000; left > 0; left -= 3_600_000) await w.clock.advance(Math.min(left, 3_600_000))
+
+  list.push({ id: 'a2', description: '403222 Sales Order COs in ACV', status: 'running', startTime: 1_000_000 + 17_000_000 })
+  await $.turn.start({ text: 'acv', turnId: 'x2', agentId: 'a2' })
+  await step($, w, 'Estimate: 90 minutes', 'a2')
+  await w.clock.advance(424_000)
+
+  list.push({ id: 'a3', description: 'A360 parity: Sales Order COs', status: 'running', startTime: 1_000_000 + 17_424_000 })
+  await $.turn.start({ text: 'parity', turnId: 'x3', agentId: 'a3' })
+  await step($, w, 'Estimate: 75 minutes', 'a3')
+  await w.clock.advance(1_219_000)
+
+  // The main session's latest line, 60 minutes: shorter than the ACV agent's time left.
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, w, 'Estimate: 60 minutes')
+  await $.turn.complete(done('t1'))
+  await w.clock.advance(22_000)
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await ui.find({ type: 'Button', text: /^2 agents running/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '· 62:15 left of 90 min' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /59:38/ })).toBeUndefined()
+
+  await ui.press({ key: 'agents' })
+  expect(await ui.find({ type: 'Text', text: '403222 Sales Order COs in ACV' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '54:19 left of 75 min' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'CO margin not shown' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /over the 60 min estimate/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('an agent that goes stale while nothing else happens drops out and the row settles', async ($, on) => {
+  const list = [{ id: 'd1', description: 'Dead agent', status: 'running', startTime: 1_000_000 }]
+  const w = world(on, list)
+
+  await start($)
+  await $.turn.start({ text: 'job', turnId: 'x1', agentId: 'd1' })
+  await step($, w, 'Estimate: 60 minutes', 'd1')
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, w, 'Started the agent.')
+  await $.turn.complete(done('t1'))
+
+  const before = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await before.find({ type: 'Button', text: /^1 agent running/ })).toBeDefined()
+  await before.unmount()
+
+  // Over 4 hours past its 60 minutes, with no event at all: the minute look drops it.
+  for (let left = 5 * 3_600_000 + 120_000; left > 0; left -= 3_600_000) await w.clock.advance(Math.min(left, 3_600_000))
+  const after = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await after.find({ type: 'Text', text: 'Idle: nothing running' })).toBeDefined()
+  await after.unmount()
+})
+
+test('the main estimate is the countdown when it has more time left than any agent', async ($, on) => {
+  const list = [{ id: 'a1', description: 'Review', status: 'running', startTime: 1_000_000 }]
+  const w = world(on, list)
+
+  await $.turn.start({ text: 'review', turnId: 'x1', agentId: 'a1' })
+  await step($, w, 'Estimate: 30 minutes', 'a1')
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step($, w, 'Estimate: 90 minutes')
+  await $.turn.complete(done('t1'))
+  await w.clock.advance(60_000)
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: '· 89:00 left of 90 min' })).toBeDefined()
+  await ui.unmount()
 })

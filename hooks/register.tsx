@@ -437,6 +437,43 @@ export function pickWork(list: readonly HeatWork[]): HeatWork | null {
   return list.length === 0 ? null : list.reduce((best, item) => (item.startedAt < best.startedAt ? item : best))
 }
 
+// The row's countdown when several figures are running (the main session's latest line and each running
+// agent's own): the one that ends last, so the row shows the most time left. Each counts from when written.
+export function longestEta(candidates: readonly (HeatStated | null | undefined)[]): HeatStated | null {
+  let best: HeatStated | null = null
+
+  for (const item of candidates) {
+    if (item != null && (best === null || item.at + item.minutes * 60_000 > best.at + best.minutes * 60_000)) {
+      best = item
+    }
+  }
+
+  return best
+}
+
+// Agent states the engine reports for one still at work.
+export function isLiveAgent(status: string): boolean {
+  return status === 'pending' || status === 'running' || status === 'waiting'
+}
+
+// An agent the engine still lists as running, but long past anything it said, is taken as finished or dead
+// (8 December 2026, after the row counted one "1522:58 over the 60 min estimate"): over its own estimate by
+// more than a countdown is kept (isStale), or, with no estimate, running for 12 hours.
+export function isAgentStale(estimate: HeatAgentEta | undefined, startedAt: number, now: number): boolean {
+  return estimate === undefined
+    ? now - startedAt >= TASK_TTL
+    : isStale({ minutes: estimate.minutes, startedAt: estimate.at }, now)
+}
+
+// The ids of the agents in the engine's list that are live by status but stale.
+export function staleAgents(
+  list: readonly AgentRow[],
+  stated: Readonly<Record<string, HeatAgentEta>>,
+  now: number,
+): string[] {
+  return list.filter(agent => isLiveAgent(agent.status) && isAgentStale(stated[agent.id], agent.startTime, now)).map(agent => agent.id)
+}
+
 // The cache line: warm while work runs, then a countdown to cold, warning colour in the last minute.
 export function cacheLabel(
   isActive: boolean,
@@ -622,9 +659,28 @@ async function tick($: EngineInterface): Promise<void> {
     }
   }
 
+  // Each agent's own figure is moved forward too, so a sleep neither makes it stale nor loses it the countdown.
+  if (paused > 0 && Object.keys(await read($, agentEtas)).length > 0) {
+    await update($, agentEtas, all =>
+      Object.fromEntries(Object.entries(all ?? {}).map(([id, item]) => [id, { ...item, at: item.at + paused }])),
+    )
+  }
+
   await dropStale($, now)
   await update($, clock, () => now)
+
+  // A dead agent raises no event of its own: once a minute while agents are counted, the list is looked at
+  // again, so one that has gone stale drops out and the work can settle.
+  if (now - lastAgentLook >= AGENT_LOOK && (await read($, agents)) > 0) {
+    lastAgentLook = now
+    await countAgents($).catch(() => undefined)
+    await settle($).catch(() => undefined)
+  }
 }
+
+// How often the tick looks at the agent list again while agents are counted.
+const AGENT_LOOK = 60 * 1000
+let lastAgentLook = 0
 
 function startTimer($: EngineInterface): void {
   if (timer === null && needsClock()) {
@@ -780,8 +836,8 @@ async function coverLaunch($: EngineInterface, id: string): Promise<void> {
 
 // The ids of the agents and held background commands running now.
 async function liveIds($: EngineInterface): Promise<string[]> {
-  const list = await $.agent.list().catch(() => [])
-  const running = list.filter(agent => agent.status === 'pending' || agent.status === 'running' || agent.status === 'waiting')
+  const list = await freshList($).catch(() => [])
+  const running = list.filter(agent => isLiveAgent(agent.status))
   const held = F.backgroundTasks ? await read($, tasks) : []
 
   return [...running.map(agent => agent.id), ...held.map(task => task.id)]
@@ -908,9 +964,23 @@ async function syncWork(
   }
 }
 
-async function countAgents($: EngineInterface): Promise<void> {
+// The engine's list with the stale agents taken out: they are not counted, listed or given a countdown.
+async function freshList($: EngineInterface): Promise<Awaited<ReturnType<EngineInterface['agent']['list']>>> {
   const list = await $.agent.list()
-  const live = list.filter(agent => agent.status === 'pending' || agent.status === 'running' || agent.status === 'waiting')
+  const stated = await read($, agentEtas)
+  const now = await $.clock.now()
+  const stale = new Set(staleAgents(list, stated, now))
+
+  return list.filter(agent => !stale.has(agent.id))
+}
+
+async function countAgents($: EngineInterface): Promise<void> {
+  const raw = await $.agent.list()
+  const stated = await read($, agentEtas)
+  const now = await $.clock.now()
+  const stale = new Set(staleAgents(raw, stated, now))
+  const list = raw.filter(agent => !stale.has(agent.id))
+  const live = list.filter(agent => isLiveAgent(agent.status))
 
   if (live.length !== (await read($, agents))) {
     await update($, agents, () => live.length)
@@ -929,8 +999,9 @@ async function countAgents($: EngineInterface): Promise<void> {
     await update($, crew, () => rows)
   }
 
-  const ids = new Set(rows.map(row => row.id))
-  const stated = await read($, agentEtas)
+  // A stale agent keeps its stated figure while the engine still lists it, so it stays judged by that figure
+  // and does not come back as "no estimate given".
+  const ids = new Set([...rows.map(row => row.id), ...stale])
 
   if (Object.keys(stated).some(id => !ids.has(id))) {
     await update($, agentEtas, all => Object.fromEntries(Object.entries(all ?? {}).filter(([id]) => ids.has(id))))
@@ -939,9 +1010,10 @@ async function countAgents($: EngineInterface): Promise<void> {
 
 async function noteAgentEstimate($: EngineInterface, agentId: string, minutes: number): Promise<void> {
   const stated = (await read($, agentEtas))[agentId]
+  const at = await $.clock.now()
 
-  if (stated?.minutes !== minutes) {
-    const at = await $.clock.now()
+  // The same figure restated keeps its start, unless the old one had gone stale: the agent is working again.
+  if (stated?.minutes !== minutes || isAgentStale(stated, at, at)) {
     await update($, agentEtas, all => ({ ...(all ?? {}), [agentId]: { minutes, at } }))
   }
 }
@@ -1411,9 +1483,13 @@ export const register: Register = (on, options) => {
       const agentsStated = isListOpen ? await read($, agentEtas) : {}
       // The main turn has ended and only agents or background commands are left.
       const isBackground = isWorking && !e.props.isWorking
-      // While anything runs, the countdown is the latest estimate the main session stated, whatever turn it
-      // came from and whatever is running; none stated, no countdown.
-      const stated = F.countdown && isWorking ? await read($, latest) : null
+      // While anything runs, the countdown is the figure with the most time left: the latest estimate the main
+      // session stated (whatever turn it came from) or a running agent's own; none stated, no countdown.
+      const mainStated = F.countdown && isWorking ? await read($, latest) : null
+      const isAgentCounted = F.countdown && F.agentList && running > 0
+      const allStated = isAgentCounted ? await read($, agentEtas) : {}
+      const agentStated = isAgentCounted ? (await read($, crew)).map(agent => allStated[agent.id]) : []
+      const stated = F.countdown && isWorking ? longestEta([mainStated, ...agentStated]) : null
       // With no estimate stated, background work says how long it has run, in words.
       const picked = stated === null && isBackground && F.workStatus && F.countdown ? pickWork(await read($, work)) : null
       const isTicking =

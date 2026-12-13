@@ -1,6 +1,6 @@
 # claude-mod-context-heat
 
-A Claude Code mod that shows, at a glance, how full a session's context window is, whether anything is still running, and how the work is doing against its estimate. It is built around one habit: write the handoff and start a new session at about 600k tokens.
+A Claude Code mod that shows, at a glance, how full a session's context window is, whether anything is still running, and how the work is doing against its estimate. It is built around one habit: write the handoff and start a new session at about 350k tokens, before Claude Code compacts the conversation.
 
 ![The row above the message box reads Working: Claude is replying, 5:57 left of 6 min, and 362k of 600k, over a strip of dots that runs from blue through green and yellow to orange](docs/row.png)
 
@@ -12,11 +12,11 @@ Each session gets a row above the message box. It says whether work is running, 
 
 ## Terms used
 
-- **Context:** everything Claude reads on each turn: your messages, its replies, files it opened and tool results. It is counted in tokens (roughly three quarters of a word each), so `362k` means about 362,000 tokens.
-- **Why 600k:** the context window holds far more, but a very long conversation gets slower, costs more per message, and Claude keeps track of early details less well. Around 600k is a good point to wrap up and start fresh. The figure is a constant you can change (see Good to know).
+- **Context:** everything Claude reads on each turn: your messages, its replies, files it opened and tool results. It is counted in tokens (roughly three quarters of a word each), so `212k` means about 212,000 tokens.
+- **Why 350k:** by default Claude Code summarises the conversation (autocompact) when it nears 400k tokens, and fine details from earlier can be lost in the summary. Writing the handoff at about 350k gets it done before that happens, while Claude still has the whole conversation to draw on. You can move the autocompact point with `/autocompact`; if you do, change the mod's figures to match. They are constants (see Good to know).
 - **Handoff:** a short document saying where the work stands and what comes next, so a new session can pick it up without re-reading the old one.
 - **Prompt cache, warm and cold:** after each message, Claude's service keeps the conversation it has already read for a short time. While it is kept (warm), your next message reuses it, so it is cheaper and starts faster. Once that time runs out (cold), the next message has to read the whole conversation again at full price. Nothing breaks and nothing is lost; it only costs more and takes a little longer. Warm is good. If you mean to carry on, reply before it goes cold.
-- **Compaction:** when the context gets close to full, Claude Code shrinks the conversation into a summary to make room. Work carries on, but fine details from earlier can be lost, so after a compaction or two it is often better to write the handoff and start a new session.
+- **Compaction:** when the context reaches the autocompact point (near 400k tokens by default), Claude Code shrinks the conversation into a summary to make room. Work carries on, but fine details from earlier can be lost, so after a compaction or two it is often better to write the handoff and start a new session.
 - **Agent:** a helper Claude starts to do part of the work in parallel, such as a search or a test run. It has its own short task and reports back when done.
 - **Background command or workflow:** a long command or multi-step job Claude started that keeps running after its reply ends, such as a test suite.
 - **Estimate:** the total time Claude says a piece of work will take, stated as `Estimate: 10 minutes` before it starts.
@@ -34,13 +34,13 @@ Faint blocks behind the conversation in the desktop app stack up and warm from b
 
 ### Dots (`dots`)
 
-A strip of 240 dots across the row, one for every 2.5k tokens. In the terminal it is a short line of text characters.
+A strip of 240 dots across the row, filling evenly up to 350k (about 1.5k tokens a dot). In the terminal it is a short line of text characters.
 
 ![The row holding only its strip of dots, lit from blue through green and yellow to orange a little past half way](docs/features/dots.png)
 
 ### Context figure (`contextFigure`)
 
-The figure on the right of the row, for example `362k of 600k`.
+The figure on the right of the row, for example `212k of 350k`.
 
 ![The row with only the figure 362k of 600k on its right](docs/features/contextFigure.png)
 
@@ -68,19 +68,19 @@ A short note on each prompt, about 110 tokens, asks Claude to state an estimate 
 
 ### Handoff warning (`handoffWarning`)
 
-At 600k the status line reads `600k: write the handoff`, the figure turns to the warning colour and the background pulses slowly.
+At 350k the status line reads `350k: write the handoff`, the figure turns to the warning colour and the background pulses slowly.
 
 ![The row reading 610k: write the handoff in amber, and the status line under the message box reading 600k: write the handoff](docs/features/handoffWarning.png)
 
 ### Red past the limit (`redPastLimit`)
 
-From 600k to 750k the dots and blocks deepen to dark red.
+From 350k to 400k, the default autocompact point, the dots and blocks deepen to dark red.
 
 ![The row at 720k of 600k, every dot lit and the right half deepened to dark red](docs/features/redPastLimit.png)
 
 ### Handoff nudge (`handoffNudge`)
 
-Once per session, when the context first reaches 585k, a notice says `585k: run /handoff, then open a new session`. It also adds the `/handoff` command, which asks Claude to update the handoff document for the current work and then tell you to open a new session in that repo's folder.
+Once per session, when the context first reaches 335k, a notice says `335k: run /handoff, then open a new session`. It also adds the `/handoff` command, which asks Claude to update the handoff document for the current work and then tell you to open a new session in that repo's folder.
 
 ![A notice above the message box reading 585k: run /handoff, then open a new session](docs/features/handoffNudge.png)
 
@@ -182,7 +182,8 @@ Start a new session afterwards. Sessions that were already open pick the mod up 
 - A permission shows as `Waiting on you` only after it has been open for 8 seconds, so an ask that auto mode's classifier settles at once never shows. It clears when the call ends or, for an agent, when the agent starts.
 - The mod uses no classic hook events (`classic.UserPromptSubmit`, `classic.PostToolUse` and the like): a security plugin installed above it can pass those on past it, so they may never arrive.
 - Notifications go through your own notification setting in Claude Code. They are headed `context-heat` and named after the repo's folder.
-- The 600k limit is the constant `LIMIT`, and the nudge point is `NUDGE_AT`, both at the top of `hooks/register.tsx`.
+- The 350k handoff point is the constant `LIMIT` and the 400k end of the dark red is `DEEP_END`, both at the top of `hooks/register.tsx`. The nudge point (`NUDGE_AT`, 15k before `LIMIT`), the size of each dot and block, and every figure shown are worked out from them.
+- The pictures in this README were taken when the handoff point was 600k, so the figures in them (`362k of 600k`, `600k: write the handoff`, `585k`) are the old ones. The layout and colours are unchanged.
 
 ## Develop
 

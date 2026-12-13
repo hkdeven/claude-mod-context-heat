@@ -160,33 +160,37 @@ function done(turnId: string, agentId?: string) {
   return { turnId, agentId, answer: '', durationMs: 0, isAborted: false, reason: 'answer' } as never
 }
 
-test('blocks stack evenly to 600k and stop at 10,368', () => {
+test('blocks stack evenly to 350k and stop at 10,368', () => {
   expect(blocksLit(0)).toBe(0)
-  expect(blocksLit(57)).toBe(0)
-  expect(blocksLit(58)).toBe(1)
-  expect(blocksLit(300_000)).toBe(5184)
-  expect(blocksLit(600_000)).toBe(10368)
+  expect(blocksLit(33)).toBe(0)
+  expect(blocksLit(34)).toBe(1)
+  expect(blocksLit(175_000)).toBe(5184)
+  expect(blocksLit(349_999)).toBe(10367)
+  expect(blocksLit(350_000)).toBe(10368)
   expect(blocksLit(700_000)).toBe(10368)
 })
 
-test('the strip lights one dot for every 2.5k and names the figure', () => {
-  expect(stripLit(120_000)).toBe(48)
-  expect(stripLit(380_000)).toBe(152)
-  expect(stripLit(610_000)).toBe(240)
-  expect(figure(380_000)).toBe('380k of 600k')
-  expect(figure(610_000)).toBe('610k: write the handoff')
-  expect(strip(380_000).split('<circle').length - 1).toBe(240)
-  expect(strip(380_000).split('opacity=".25"').length - 1).toBe(88)
+test('the strip lights 240 dots evenly to 350k and names the figure', () => {
+  expect(stripLit(70_000)).toBe(48)
+  expect(stripLit(210_000)).toBe(144)
+  expect(stripLit(349_999)).toBe(239)
+  expect(stripLit(350_000)).toBe(240)
+  expect(stripLit(360_000)).toBe(240)
+  expect(figure(210_000)).toBe('210k of 350k')
+  expect(figure(360_000)).toBe('360k: write the handoff')
+  expect(strip(210_000).split('<circle').length - 1).toBe(240)
+  expect(strip(210_000).split('opacity=".25"').length - 1).toBe(96)
 })
 
-test('past 600k the red deepens until 750k', () => {
-  expect(overrun(600_000)).toBe(0)
-  expect(overrun(675_000)).toBe(0.5)
+test('past 350k the red deepens until 400k', () => {
+  expect(overrun(350_000)).toBe(0)
+  expect(overrun(375_000)).toBe(0.5)
+  expect(overrun(400_000)).toBe(1)
   expect(overrun(900_000)).toBe(1)
   expect(heat(1, 1)).toBe('#7a1010')
-  expect(scene(750_000).includes('#7a1010')).toBe(true)
-  expect(strip(750_000).includes('#7a1010')).toBe(true)
-  expect(strip(600_000).includes('#d62828')).toBe(true)
+  expect(scene(400_000).includes('#7a1010')).toBe(true)
+  expect(strip(400_000).includes('#7a1010')).toBe(true)
+  expect(strip(350_000).includes('#d62828')).toBe(true)
 })
 
 test('blocks warm from cool blue to red', () => {
@@ -194,11 +198,11 @@ test('blocks warm from cool blue to red', () => {
   expect(heat(1)).toBe('#d62828')
 })
 
-test('the scene pulses only from 600k', () => {
-  expect(scene(599_999).includes('class="full"')).toBe(false)
-  expect(scene(600_000).includes('class="full"')).toBe(true)
-  expect(scene(300_000).split('fill="url(#r').length - 1).toBe(36)
-  expect(scene(300_100).includes('width="10" height="10" fill="url(#r36)"')).toBe(true)
+test('the scene pulses only from 350k', () => {
+  expect(scene(349_999).includes('class="full"')).toBe(false)
+  expect(scene(350_000).includes('class="full"')).toBe(true)
+  expect(scene(175_000).split('fill="url(#r').length - 1).toBe(36)
+  expect(scene(175_050).includes('width="10" height="10" fill="url(#r36)"')).toBe(true)
 })
 
 test('the work row names what is running', () => {
@@ -314,14 +318,14 @@ test('dots off: the row draws no strip', { options: { dots: false } }, async $ =
   const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
 
   expect(await ui.find({ type: 'Svg' })).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: /of 600k/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /of 350k/ })).toBeDefined()
   await ui.unmount()
 })
 
 test('contextFigure off: no figure on the row', { options: { contextFigure: false } }, async $ => {
   const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
 
-  expect(await ui.find({ type: 'Text', text: /of 600k/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /of 350k/ })).toBeUndefined()
   await ui.unmount()
 })
 
@@ -341,7 +345,7 @@ test('every row feature off: the mod draws no row', { options: ALL_OFF }, async 
   const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
 
   expect(await ui.find({ type: 'Text', text: 'engine' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /Idle|of 600k/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /Idle|of 350k/ })).toBeUndefined()
   expect(await ui.find({ type: 'Svg' })).toBeUndefined()
   await ui.unmount()
 })
@@ -399,47 +403,47 @@ test('estimateNote off: nothing is added to a prompt', { options: { estimateNote
 
 test('handoffWarning off: no status line, plain figure, no pulse', { options: { handoffWarning: false } }, async ($, on) => {
   const { seen } = world(on)
-  await measure($, 610_000)
+  await measure($, 360_000)
   const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
 
   expect(seen.statuses).toBe(0)
-  expect(await ui.find({ type: 'Text', text: '610k of 600k' })).toBeDefined()
-  expect(scene(610_000, false).includes('class="full"')).toBe(false)
+  expect(await ui.find({ type: 'Text', text: '360k of 350k' })).toBeDefined()
+  expect(scene(360_000, false).includes('class="full"')).toBe(false)
   await ui.unmount()
 })
 
 test('handoffWarning on: the status line and the warning figure', async ($, on) => {
   const { seen } = world(on)
-  await measure($, 610_000)
+  await measure($, 360_000)
   const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
 
   expect(seen.statuses).toBe(1)
-  expect(await ui.find({ type: 'Text', text: '610k: write the handoff' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '360k: write the handoff' })).toBeDefined()
   await ui.unmount()
 })
 
-test('redPastLimit off: nothing deepens past 600k', () => {
-  expect(overrun(750_000, false)).toBe(0)
-  expect(strip(750_000, false).includes('#7a1010')).toBe(false)
-  expect(scene(750_000, true, false).includes('#7a1010')).toBe(false)
+test('redPastLimit off: nothing deepens past 350k', () => {
+  expect(overrun(400_000, false)).toBe(0)
+  expect(strip(400_000, false).includes('#7a1010')).toBe(false)
+  expect(scene(400_000, true, false).includes('#7a1010')).toBe(false)
 })
 
-// 585k nudge
+// 335k nudge
 
-test('the 585k nudge is due once only', () => {
-  expect(nudgeDue(584_999, false)).toBe(false)
-  expect(nudgeDue(585_000, false)).toBe(true)
+test('the 335k nudge is due once only', () => {
+  expect(nudgeDue(334_999, false)).toBe(false)
+  expect(nudgeDue(335_000, false)).toBe(true)
   expect(nudgeDue(700_000, true)).toBe(false)
 })
 
-test('handoffNudge on: one notice at 585k and the /handoff command', { options: { backdrop: false } }, async ($, on) => {
+test('handoffNudge on: one notice at 335k and the /handoff command', { options: { backdrop: false } }, async ($, on) => {
   const { seen, clock } = world(on)
   await start($)
-  await measure($, 586_000)
-  await measure($, 590_000)
-  await measure($, 620_000)
+  await measure($, 336_000)
+  await measure($, 340_000)
+  await measure($, 370_000)
 
-  expect(seen.toasts).toEqual(['585k: run /handoff, then open a new session'])
+  expect(seen.toasts).toEqual(['335k: run /handoff, then open a new session'])
   expect(seen.commands).toEqual(['handoff'])
 
   const ran = await $.command.run({ command: 'handoff' } as never)
@@ -451,7 +455,7 @@ test('handoffNudge on: one notice at 585k and the /handoff command', { options: 
 test('handoffNudge off: no notice and no command', { options: { handoffNudge: false, backdrop: false } }, async ($, on) => {
   const { seen } = world(on)
   await start($)
-  await measure($, 590_000)
+  await measure($, 340_000)
 
   expect(seen.toasts).toEqual([])
   expect(seen.commands).toEqual([])

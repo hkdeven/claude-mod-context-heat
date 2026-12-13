@@ -1,7 +1,7 @@
 {
   "name": "context-heat",
-  "version": "0.2.0",
-  "description": "Background blocks that stack up and warm toward 600k context tokens, plus a row that says whether work is still running.",
+  "version": "0.3.0",
+  "description": "Background blocks that stack up and warm toward 350k context tokens, the point to write the handoff before autocompact near 400k, plus a row that says whether work is still running.",
   "types": "./types/index.d.ts",
   "userConfig": {
     "backdrop": {
@@ -13,13 +13,13 @@
     "dots": {
       "type": "boolean",
       "title": "dots",
-      "description": "The strip of 240 dots across the row, one for every 2.5k tokens.",
+      "description": "The strip of 240 dots across the row, filling evenly up to 350k tokens.",
       "default": true
     },
     "contextFigure": {
       "type": "boolean",
       "title": "contextFigure",
-      "description": "The context figure on the right of the row, for example \"362k of 600k\".",
+      "description": "The context figure on the right of the row, for example \"212k of 350k\".",
       "default": true
     },
     "workStatus": {
@@ -49,19 +49,19 @@
     "handoffWarning": {
       "type": "boolean",
       "title": "handoffWarning",
-      "description": "At 600k: the status line entry, the figure in the warning colour and the slow pulse of the background.",
+      "description": "At 350k: the status line entry, the figure in the warning colour and the slow pulse of the background.",
       "default": true
     },
     "redPastLimit": {
       "type": "boolean",
       "title": "redPastLimit",
-      "description": "From 600k to 750k the dots and background blocks deepen to dark red.",
+      "description": "From 350k to 400k the dots and background blocks deepen to dark red.",
       "default": true
     },
     "handoffNudge": {
       "type": "boolean",
       "title": "handoffNudge",
-      "description": "Once per session at 585k, a notice to run /handoff; also adds the /handoff command.",
+      "description": "Once per session at 335k, a notice to run /handoff; also adds the /handoff command.",
       "default": true
     },
     "cacheTimer": {

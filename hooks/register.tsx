@@ -7,9 +7,9 @@
 export const FEATURES = {
   // Faint blocks behind the conversation in the desktop app that stack up as the context fills.
   backdrop: true,
-  // The strip of 240 dots across the row, one for every 2.5k tokens.
+  // The strip of 240 dots across the row, filling evenly up to the handoff point (about 1.5k tokens a dot).
   dots: true,
-  // The context figure on the right of the row, for example "362k of 600k".
+  // The context figure on the right of the row, for example "212k of 350k".
   contextFigure: true,
   // "Working: ..." or "Idle: nothing running" on the left of the row.
   workStatus: true,
@@ -20,11 +20,11 @@ export const FEATURES = {
   // A short note on each prompt asking Claude to state an estimate. Only added while countdown or
   // notifications is on, since nothing else reads the estimate.
   estimateNote: true,
-  // At 600k: the status line entry, the figure in the warning colour and the slow pulse of the background.
+  // At 350k: the status line entry, the figure in the warning colour and the slow pulse of the background.
   handoffWarning: true,
-  // From 600k to 750k the dots and background blocks deepen to dark red.
+  // From 350k to 400k the dots and background blocks deepen to dark red.
   redPastLimit: true,
-  // Once per session at 585k, a notice to run /handoff; also adds the /handoff command.
+  // Once per session at 335k, a notice to run /handoff; also adds the /handoff command.
   handoffNudge: true,
   // "Cache warm", then "Cache cold in m:ss", then "Cache cold", on a small line under the dots.
   cacheTimer: true,
@@ -52,19 +52,27 @@ export type Feature = keyof typeof FEATURES
 export type Features = Record<Feature, boolean>
 
 const SCENE = 'heat-blocks'
-const LIMIT = 600_000
+// The handoff point, in tokens. Claude Code summarises (autocompacts) a conversation near 400k by default,
+// so the handoff is written before that. The dots and the blocks both fill exactly at LIMIT, and every
+// figure and message below is worked out from these constants: change the numbers here and nowhere else.
+const LIMIT = 350_000
+// Where the deepening to dark red ends: the autocompact point.
+const DEEP_END = 400_000
 const COLS = 144
 const ROWS = 72
 const STRIP_COLS = 120
 const STRIP = STRIP_COLS * 2
-const OVER = 150_000
+// The width of the deepening, from LIMIT to DEEP_END.
+const OVER = DEEP_END - LIMIT
 const DEEP = [122, 16, 16] as const
 const BLOCKS = COLS * ROWS
-const HANDOFF = '600k: write the handoff'
+// LIMIT as it is shown, for example "350k".
+const LIMIT_K = `${Math.round(LIMIT / 1000)}k`
+const HANDOFF = `${LIMIT_K}: write the handoff`
 
-// The context size at which the handoff nudge shows, once per session.
-export const NUDGE_AT = 585_000
-const NUDGE_TEXT = '585k: run /handoff, then open a new session'
+// The context size at which the handoff nudge shows, once per session: 15k before the handoff point.
+export const NUDGE_AT = LIMIT - 15_000
+const NUDGE_TEXT = `${Math.round(NUDGE_AT / 1000)}k: run /handoff, then open a new session`
 
 // How long the prompt cache is taken to last when a reply does not say. An assumption: the engine
 // reports the lifetime of each cache write (5 minutes or 1 hour) and that is used where it is given.
@@ -200,13 +208,13 @@ const STOPS = [
   [214, 40, 40],
 ] as const
 
-// How far past 600k the session is, 0 at the limit to 1 at 750k; always 0 with redPastLimit off.
+// How far past LIMIT the session is, 0 at the limit to 1 at DEEP_END; always 0 with redPastLimit off.
 export function overrun(count: number, isRed = true): number {
   return isRed ? Math.max(0, Math.min(1, (count - LIMIT) / OVER)) : 0
 }
 
 // Cool blue for the first block, through green, yellow and orange, to red for the last.
-// Past 600k every block deepens toward dark red, the warm ones most.
+// Past LIMIT every block deepens toward dark red, the warm ones most.
 export function heat(fraction: number, over = 0): string {
   const f = Math.max(0, Math.min(1, fraction))
   const x = f * (STOPS.length - 1)
@@ -266,7 +274,7 @@ export function stripLit(count: number): number {
   return Math.max(0, Math.min(STRIP, Math.floor((count * STRIP) / LIMIT)))
 }
 
-// This session's own level: two rows of 120 dots across the full row, one dot for every 2.5k, filled column by column.
+// This session's own level: two rows of 120 dots across the full row, each dot an equal share of LIMIT, filled column by column.
 export function strip(count: number, isRed = true): string {
   const lit = stripLit(count)
   const over = overrun(count, isRed)
@@ -286,10 +294,10 @@ export function strip(count: number, isRed = true): string {
 export function figure(count: number, isWarning = true): string {
   const thousands = Math.round(count / 1000)
 
-  return isWarning && count >= LIMIT ? `${thousands}k: write the handoff` : `${thousands}k of 600k`
+  return isWarning && count >= LIMIT ? `${thousands}k: write the handoff` : `${thousands}k of ${LIMIT_K}`
 }
 
-// True the first time a session reaches 585k; false before and after.
+// True the first time a session reaches NUDGE_AT; false before and after.
 export function nudgeDue(count: number, isNudged: boolean): boolean {
   return count >= NUDGE_AT && !isNudged
 }
@@ -1456,7 +1464,7 @@ export const register: Register = (on, options) => {
       return (
         <Svg
           source={scene(count, F.handoffWarning, F.redPastLimit)}
-          alt={`Context ${Math.round(count / 1000)}k of 600k`}
+          alt={`Context ${Math.round(count / 1000)}k of ${LIMIT_K}`}
           isInteractive
         />
       )
